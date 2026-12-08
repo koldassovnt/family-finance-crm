@@ -360,7 +360,10 @@ account in one step — one at a time would split the holding in two. Owner
 only. The holding stays on its market: `to` must be in that market's format,
 and on KASE and AIX the market is asked about it, as on entry. `from` is
 matched as written, case aside, so rows that predate the format can still be
-renamed; one held on two markets in the account is a 409. A `to` already
+renamed. An optional `market` (2026-12-08, asked for by the frontend for the
+owner) renames only the holding on that market — a 400 on `from` when the
+ticker is not traded there, a 400 on `market` for a coin; without it, a ticker
+held on two markets in the account is a 409. A `to` already
 traded on that market in the account is a 409: merging two histories could not be undone by
 renaming back. It answers with the account's holdings. The new name has no
 price until the next refresh.

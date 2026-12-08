@@ -158,9 +158,62 @@ class InvestmentServiceImplTest {
         }
     }
 
+    @Test
+    fun `a rename given a market renames only the holding on that market`() {
+        val broker = account(owner, currency = "KZT", type = AccountType.BROKER)
+        val onKase = opening(broker, "HSBK", Market.KASE)
+        val onAix = opening(broker, "HSBK", Market.AIX)
+        every { accountService.getOwnedBy(broker.idValue, owner) } returns broker
+        every { transactionRepository.findTradesByAccount(broker) } returns listOf(onKase, onAix)
+
+        service.renameTicker(broker.idValue, owner, RenameTickerRequest(from = "HSBK", to = "HSBK2", market = Market.AIX))
+
+        assertEquals(listOf("HSBK", "HSBK2"), listOf(onKase.ticker, onAix.ticker))
+    }
+
+    @Test
+    fun `a rename without a market of a ticker held on two markets is refused`() {
+        val broker = account(owner, currency = "KZT", type = AccountType.BROKER)
+        every { accountService.getOwnedBy(broker.idValue, owner) } returns broker
+        every { transactionRepository.findTradesByAccount(broker) } returns
+            listOf(opening(broker, "HSBK", Market.KASE), opening(broker, "HSBK", Market.AIX))
+
+        assertThrows<ConflictException> {
+            service.renameTicker(broker.idValue, owner, RenameTickerRequest(from = "HSBK", to = "HSBK2"))
+        }
+    }
+
+    @Test
+    fun `a rename on a market the ticker is not traded on in the account is rejected`() {
+        val broker = account(owner, currency = "KZT", type = AccountType.BROKER)
+        every { accountService.getOwnedBy(broker.idValue, owner) } returns broker
+        every { transactionRepository.findTradesByAccount(broker) } returns listOf(opening(broker, "HSBK", Market.KASE))
+
+        val error =
+            assertThrows<ValidationException> {
+                service.renameTicker(broker.idValue, owner, RenameTickerRequest(from = "HSBK", to = "HSBK2", market = Market.AIX))
+            }
+
+        assertEquals(setOf("from"), error.fieldErrors.keys)
+    }
+
+    @Test
+    fun `a rename of a coin given a market is rejected`() {
+        val exchange = account(owner, currency = "USD", type = AccountType.CRYPTO)
+        every { accountService.getOwnedBy(exchange.idValue, owner) } returns exchange
+
+        val error =
+            assertThrows<ValidationException> {
+                service.renameTicker(exchange.idValue, owner, RenameTickerRequest(from = "TON/USD", to = "GRAM/USD", market = Market.US))
+            }
+
+        assertEquals(setOf("market"), error.fieldErrors.keys)
+    }
+
     private fun opening(
         account: Account,
         ticker: String,
+        market: Market? = null,
     ) = Transaction(
         type = TransactionType.TRADE,
         amount = BigDecimal("100.0000"),
@@ -175,6 +228,7 @@ class InvestmentServiceImplTest {
         note = null,
         tradeSide = TradeSide.OPENING,
         ticker = ticker,
+        market = market,
         quantity = BigDecimal("1"),
         unitPrice = BigDecimal("100"),
     ).withId()

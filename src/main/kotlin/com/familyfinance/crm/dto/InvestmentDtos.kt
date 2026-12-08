@@ -17,6 +17,12 @@ data class RenameTickerRequest(
     @field:NotBlank(message = "must not be blank")
     @field:Size(max = 32, message = "must be at most 32 characters")
     val to: String,
+    /**
+     * The market of the holding to rename, for a ticker held on two in one
+     * account. Optional: left out, every trade of [from] is renamed, and one
+     * held on two markets is a 409. Never sent for a coin.
+     */
+    val market: Market? = null,
 )
 
 /**

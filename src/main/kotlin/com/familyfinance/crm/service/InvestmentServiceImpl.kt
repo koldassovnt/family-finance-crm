@@ -40,10 +40,17 @@ class InvestmentServiceImpl(
         // A write path: the owner only, never a viewer.
         val account = accountService.getOwnedBy(accountId, owner)
         val from = request.from.trim()
+        if (request.market != null && isCoinPair(from)) throw invalidField("market", "is not valid for a coin")
         val trades = transactionRepository.findTradesByAccount(account)
         // Case aside: KASE answers `hsbkb2` as `HSBKb2`, and older rows were stored uppercase.
-        val renamed = trades.filter { it.ticker.equals(from, ignoreCase = true) }
-        if (renamed.isEmpty()) throw invalidField("from", "is not a ticker traded in this account")
+        val named = trades.filter { it.ticker.equals(from, ignoreCase = true) }
+        if (named.isEmpty()) throw invalidField("from", "is not a ticker traded in this account")
+        val renamed =
+            request.market?.let { market ->
+                named
+                    .filter { marketOf(it) == market }
+                    .ifEmpty { throw invalidField("from", "is not traded on $market in this account") }
+            } ?: named
         val markets = renamed.map(::marketOf).distinct()
         if (markets.size > 1) {
             throw ConflictException("$from is held on ${markets.joinToString(" and ")} in this account; a rename cannot tell which")
