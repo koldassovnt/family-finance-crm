@@ -25,8 +25,8 @@ transaction exchange rate, V4 budget versions, V5 goal archived + password
 rotation, V6 bills, V7 topics, V8 shares, V9 trades, V10 market quotes, V11 a
 family flag on transactions (withdrawn and dropped by V12), V12 planned
 purchases, V13 a user's Telegram username, V14 the Telegram user and chat
-ids, V15 a stock trade's and a stock quote's market. Live runs `1.6.2`, deployed 2026-10-20 after an on-demand
-dump (`family_finance-2026-10-20_1704.dump`); `1.6.1` went out earlier the same day, `1.6.0` on 2026-10-15.
+ids, V15 a stock trade's and a stock quote's market. Live runs `1.7.0`, deployed 2026-12-08 after an on-demand
+dump (`family_finance-2026-12-08_2215.dump`), with `db/backfill-trade-markets.sql` run straight after; `1.6.2` on 2026-10-20, `1.6.1` earlier that day, `1.6.0` on 2026-10-15.
 
 **Tests: 347, all passing** (2026-10-20), unit-only with MockK. Integration tests are
 deliberately deferred by the requirements until there is a frontend and a
@@ -35,7 +35,7 @@ so this is worth revisiting rather than treating as settled.
 
 ### Endpoints added most recently
 
-- Markets (2026-12-08, `V15`, not yet deployed when written): a stock
+- Markets (2026-12-08, `V15`, deployed as `1.7.0` that day): a stock
   `TRADE` takes `market` (`US`, `KASE`, `AIX`), listed by
   `GET /api/v1/market-data/markets`; `TransactionResponse` and each holding
   gained `market`, and the export a `Market` column. A stock may only be
