@@ -58,6 +58,7 @@ class ReportServiceImplTest {
                 "To currency",
                 "Trade side",
                 "Ticker",
+                "Market",
                 "Quantity",
                 "Unit price",
                 "Note",
@@ -163,7 +164,7 @@ class ReportServiceImplTest {
 
         assertEquals(
             emptyList(),
-            listOf("To account", "Category", "Topic", "To amount", "Trade side", "Ticker", "Quantity", "Unit price", "Note")
+            listOf("To account", "Category", "Topic", "To amount", "Trade side", "Ticker", "Market", "Quantity", "Unit price", "Note")
                 .mapNotNull { sheet.cell(1, it) },
         )
     }

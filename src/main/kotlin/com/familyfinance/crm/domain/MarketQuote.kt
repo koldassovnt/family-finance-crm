@@ -34,4 +34,12 @@ class MarketQuote(
     /** Where a `STOCK` trades, as the price API names it; null for the other kinds. */
     @Column(length = 32)
     var exchange: String? = null,
+    /**
+     * The market a `STOCK` quote is for, since one ticker can trade on two
+     * (`HSBK` is on KASE and AIX). Null for the other kinds, and on a stock
+     * quote stored before markets existed: read it through `quoteMarket()`.
+     */
+    @Enumerated(EnumType.STRING)
+    @Column(length = 16)
+    var market: Market? = null,
 ) : BaseEntity()

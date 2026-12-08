@@ -32,6 +32,21 @@ enum class TradeSide { BUY, SELL, OPENING }
  */
 enum class QuoteKind { STOCK, CRYPTO, CURRENCY }
 
+/**
+ * Where a stock trades, picked on the trade — see "Markets" in
+ * `phase-5-investments.md`. Each one is also where its price comes from.
+ * [currency] is set only where every listing is in one currency; on KASE and
+ * AIX each instrument has its own, which the market is asked for.
+ */
+enum class Market(
+    val displayName: String,
+    val currency: String?,
+) {
+    US("US exchanges (NYSE, NASDAQ, AMEX)", "USD"),
+    KASE("Kazakhstan Stock Exchange", null),
+    AIX("Astana International Exchange", null),
+}
+
 /** `MONTHLY` only — `YEARLY` waits for an actual need. */
 enum class BudgetPeriod { MONTHLY, }
 

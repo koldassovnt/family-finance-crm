@@ -20,12 +20,12 @@ section below was last checked on 2026-09-20; that repo moves on its own.
 The original Phase 7 (*Automation & Family Access*) was dropped and its number
 reused by topics. Phases 5 and 6 keep theirs.
 
-**Migrations run to `V14`.** V1 initial schema, V2 budgets/goals, V3
+**Migrations run to `V15`.** V1 initial schema, V2 budgets/goals, V3
 transaction exchange rate, V4 budget versions, V5 goal archived + password
 rotation, V6 bills, V7 topics, V8 shares, V9 trades, V10 market quotes, V11 a
 family flag on transactions (withdrawn and dropped by V12), V12 planned
 purchases, V13 a user's Telegram username, V14 the Telegram user and chat
-ids. Live runs `1.6.2`, deployed 2026-10-20 after an on-demand
+ids, V15 a stock trade's and a stock quote's market. Live runs `1.6.2`, deployed 2026-10-20 after an on-demand
 dump (`family_finance-2026-10-20_1704.dump`); `1.6.1` went out earlier the same day, `1.6.0` on 2026-10-15.
 
 **Tests: 347, all passing** (2026-10-20), unit-only with MockK. Integration tests are
@@ -35,6 +35,15 @@ so this is worth revisiting rather than treating as settled.
 
 ### Endpoints added most recently
 
+- Markets (2026-12-08, `V15`, not yet deployed when written): a stock
+  `TRADE` takes `market` (`US`, `KASE`, `AIX`), listed by
+  `GET /api/v1/market-data/markets`; `TransactionResponse` and each holding
+  gained `market`, and the export a `Market` column. A stock may only be
+  bought from an account in the currency its market quotes it in; KASE and
+  AIX are asked on entry. AIX prices come from its market-watch backend.
+  A trade sent without `market` is read the old way, so the bot and frontend
+  are unaffected until they send it. `db/backfill-trade-markets.sql` fills
+  the column for older rows, run by hand. **Tests: 394.**
 - The Telegram bot as a client (2026-10-15, `V14`): `X-Bot-Token` against
   `BOT_API_TOKEN`, `POST /api/v1/bot/link` on `/start`, and
   `GET /api/v1/bot/bills-due?date=` for its 10:00 reminder. With

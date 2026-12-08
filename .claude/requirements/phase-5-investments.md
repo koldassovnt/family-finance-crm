@@ -6,6 +6,11 @@ draft (a shared `Instrument` table, a separate `trades` table, manual price
 snapshots, trades that did not move cash) was never built and is superseded
 by this document.
 
+Markets (2026-12-08, migration `V15`): a stock trade says which market it
+trades on — `US`, `KASE` or `AIX` — instead of the account's currency deciding
+it, and a stock may only be bought from an account in the currency its market
+quotes it in. See "Markets" below; "Ticker format" and "Currency" changed with it.
+
 ## Scope
 
 Record what is bought and sold in a broker or crypto account, and show what is
@@ -31,13 +36,16 @@ are what make this the right shape:
 
 ### Fields
 
-On top of the common transaction fields, a `TRADE` carries four of its own.
-All four are set on a trade and null on everything else (a `CHECK` enforces it).
+On top of the common transaction fields, a `TRADE` carries four of its own,
+set on a trade and null on everything else (a `CHECK` enforces it), and a
+fifth, `market`, set on a stock trade only.
 
 - `tradeSide: enum` — `BUY`, `SELL`, `OPENING`
-- `ticker: String` — trimmed and stored uppercase, in the format its account
-  requires (see "Ticker format"). **There is no instrument table.** Whether it
-  is a stock, an ETF, a bond or a coin goes in the transaction's `note`.
+- `ticker: String` — trimmed, in the format its market requires (see "Ticker
+  format"): uppercase for a coin and a `US` stock, the exchange's own spelling
+  on KASE and AIX. **There is no instrument table.** Whether it is a stock, an
+  ETF, a bond or a coin goes in the transaction's `note`.
+- `market: enum` — `US`, `KASE`, `AIX`; null on a coin. See "Markets".
 - `quantity: BigDecimal` — `NUMERIC(28,10)`. Fractional on purpose: a crypto
   quantity is rarely whole.
 - `unitPrice: BigDecimal` — `NUMERIC(28,10)`, the price of one unit **in the
@@ -50,15 +58,15 @@ total rounds to zero is rejected.
 
 ### Ticker format
 
-Decided by the owner on 2026-10-09: one spelling per kind of account, enforced
-on create and on edit (400 on `ticker`). It is what lets a holding be matched
-to a price with no instrument table. The frontend must apply the same rules.
+Enforced on create and on edit (400 on `ticker` or `market`). The ticker and
+the market together are what match a holding to its price with no instrument
+table. The frontend must apply the same rules.
 
-| What | Format | Example | Where it is accepted |
-|------|--------|---------|----------------------|
-| A coin | `COIN/CUR`, `CUR` = the account's currency | `GRAM/USD` | any `CRYPTO` or `BROKER` account |
-| A stock, foreign currency | `SYMBOL.EXCHANGE`, suffix of 1–6 letters | `VEA.US` | a `BROKER` account in any currency but KZT |
-| A stock, KZT | plain, letters and digits only | `HSBK`, `KZTO` | a `BROKER` account in KZT |
+| What | `market` | Format | Example | Where it is accepted |
+|------|----------|--------|---------|----------------------|
+| A coin | none — rejected if sent | `COIN/CUR`, `CUR` = the account's currency | `GRAM/USD` | any `CRYPTO` or `BROKER` account |
+| A US stock | `US` | `SYMBOL.US`, stored uppercase | `VEA.US` | a `BROKER` account in USD |
+| A KASE or AIX stock | `KASE`, `AIX` | the exchange's own code: letters, digits, `.`, `_`, `-`, up to 32, **case kept** | `HSBK`, `CORE_KZ`, `CORE.K`, `HSBKb2` | a `BROKER` account in the currency that market quotes it in |
 
 **The `/` is what makes a ticker a coin, not the account's type.** The first
 version went by account type, and the first look at live data showed the
@@ -66,18 +74,61 @@ owner's coins sitting in an account typed `BROKER` (created before `CRYPTO`
 existed): they would have been sent to the stock API and could not have been
 renamed. A `CRYPTO` account takes coins only; a `BROKER` account takes both.
 
-Existing rows are not rewritten; the rule applies to what is entered from now on.
+The `.US` suffix stays on US tickers (the owner's choice, 2026-12-08), even
+though `market` now says the same thing.
+
+**Without a `market`** a stock trade is read by the rules of 2026-10-09, so
+the bot and the frontend keep working until they send one: `SYMBOL.EXCHANGE`
+in a non-KZT account is `US`, a plain ticker (letters and digits) in a KZT
+account is `KASE`. The market so read is stored on the trade, and the currency
+rule below still applies. A trade stored before `V15` has a null `market`;
+the app reads it the same way (`legacyMarket` in `Tickers.kt`), and
+`db/backfill-trade-markets.sql` fills the column in by those rules — a
+one-off the owner runs by hand, not a migration.
 
 ### Currency
 
-An asset is bought in the currency of the account it is bought from. There is
-no per-instrument currency and no instrument-to-account conversion: to buy
-something priced in EUR, create a EUR broker account and buy it there.
+An asset is bought in the currency of the account it is bought from, and
+**only from an account in the currency its market quotes it in** (the owner's
+rule, 2026-12-08): a USD stock from a USD account, a KZT one from a KZT
+account. There is no instrument-to-account conversion. How it is checked:
+
+- `US` is always USD, so a `US` trade needs a USD account (400 on `market`).
+- On KASE and AIX each listing has its own currency — KASE quotes `HSBK` in
+  KZT and `CORE_KZ` in USD; AIX lists Solidcore twice, `CORE` in USD and
+  `CORE.K` in KZT — so the market is **asked when the trade is entered**
+  (create, a `PATCH` of `ticker` or `market`, a rename): one free call, see
+  "Markets". A different currency is a 400 on `ticker` ("CORE_KZ is quoted in
+  USD on KASE: buy it from a USD account"), and so is a ticker the market does
+  not list, which catches typos. The market's own spelling is what is stored,
+  so `hsbkb2` is saved as `HSBKb2`.
+- **If the market cannot be asked** (down, timed out, changed its answer) the
+  trade is accepted as written: these endpoints must never block anything. A
+  listing whose currency the market leaves blank is accepted too.
+- A coin is quoted in the account's currency by its spelling, as before.
 
 `exchangeRate` is the existing transaction field with its existing meaning —
 KZT per 1 unit of the account's currency — and the existing rule: required for
 a non-KZT account, 1 for a KZT one. So every trade records what it cost in KZT
 at the time (`amountKzt`).
+
+### Markets
+
+| `market` | What | Price from | Currency |
+|----------|------|-----------|----------|
+| `US` | US exchanges (NYSE, NASDAQ, AMEX) | API Ninjas, under its daily cap | USD |
+| `KASE` | Kazakhstan Stock Exchange | kase.kz — see "KASE" | per listing |
+| `AIX` | Astana International Exchange | AIX's market-watch backend — see "AIX" | per listing |
+
+`GET /api/v1/market-data/markets` lists them for the trade form's picker, as
+`{code, name, currency}`; `currency` is set only where it is fixed (`USD` for
+`US`), so the form can offer `US` to USD accounts only. The list is code, not
+data: each market needs its own price source, so a new one is a new enum
+value with its client.
+
+A ticker can trade on two markets (`HSBK` is on KASE and AIX), so prices are
+kept per market (`market_quotes.market`), and a holding is one per account,
+**market** and ticker. A sale must come from the holding on its own market.
 
 ### Accounts
 
@@ -107,19 +158,22 @@ at the time (`amountKzt`).
 
 ### Editing and deleting
 
-- `PATCH` accepts `ticker`, `quantity`, `unitPrice`, `exchangeRate`,
+- `PATCH` accepts `ticker`, `market`, `quantity`, `unitPrice`, `exchangeRate`,
   `occurredOn` and `note`. A changed quantity or price re-derives `amount` and
-  re-applies the balance difference. Type, side and account are immutable —
-  delete and recreate.
+  re-applies the balance difference. A changed ticker or market re-checks both,
+  asking the market again. Type, side and account are immutable — delete and
+  recreate.
 - A correction or a delete that would leave **more of a ticker sold than
   bought** in the account is a `409`: the sale's cash would otherwise stay in
   the balance with nothing sold. Correct or delete the sale first.
-- The four trade fields are rejected on any transaction that is not a `TRADE`.
+- The trade fields, `market` included, are rejected on any transaction that
+  is not a `TRADE`.
 
 ## Holdings
 
 Derived on read from the trades, never stored — the same reasoning as budget
-usage and goal progress. One holding per **account and ticker**:
+usage and goal progress. One holding per **account, market and ticker**, each
+carrying its `market` (null for a coin):
 
 - `quantity` — bought and opening quantities, less sold.
 - `cost` / `costKzt` — what the units still held cost, in the account's
@@ -152,14 +206,16 @@ last few decimals (61000.4965 rather than 61000.5). Display it rounded.
 
 | Method | Path                              | Purpose |
 |--------|-----------------------------------|---------|
-| POST   | `/api/v1/transactions`            | record a trade: `type=TRADE`, `accountId`, `tradeSide`, `ticker`, `quantity`, `unitPrice`, `exchangeRate` (non-KZT account), optional `occurredOn`, `note` |
-| PATCH  | `/api/v1/transactions/{id}`       | correct `ticker`, `quantity`, `unitPrice`, `exchangeRate`, `occurredOn`, `note` |
+| POST   | `/api/v1/transactions`            | record a trade: `type=TRADE`, `accountId`, `tradeSide`, `ticker`, `market` (a stock), `quantity`, `unitPrice`, `exchangeRate` (non-KZT account), optional `occurredOn`, `note` |
+| PATCH  | `/api/v1/transactions/{id}`       | correct `ticker`, `market`, `quantity`, `unitPrice`, `exchangeRate`, `occurredOn`, `note` |
 | DELETE | `/api/v1/transactions/{id}`       | soft delete; the balance is reversed and holdings recompute |
 | GET    | `/api/v1/investments`             | every holding across the caller's own accounts, with totals |
 | GET    | `/api/v1/accounts/{id}/holdings`  | the same shape for one account; readable by a viewer |
 
-`TransactionResponse` gained `tradeSide`, `ticker`, `quantity` and `unitPrice`,
-null on anything that is not a trade.
+`TransactionResponse` gained `tradeSide`, `ticker`, `market`, `quantity` and
+`unitPrice`, null on anything that is not a trade; `market` is null on a coin
+too, and read the old way for a trade stored without one. The XLSX export
+gained a `Market` column after `Ticker`.
 
 Both holdings endpoints return:
 
@@ -167,7 +223,7 @@ Both holdings endpoints return:
 {
   "holdings": [
     {
-      "ticker": "VOO",
+      "ticker": "VOO.US", "market": "US",
       "accountId": "…", "accountName": "Freedom USD", "accountType": "BROKER",
       "currency": "USD",
       "quantity": 2,
@@ -198,8 +254,8 @@ the service's only outbound dependency until KASE prices were added on
 | Stock, ETF, bond | `VEA.US` | `GET /v1/stockprice?ticker=VEA` | `STOCK` / `VEA.US`, in the currency the API reports |
 | Coin | `BTC/USD` | `GET /v1/cryptoprice?symbol=BTCUSDT` | `CRYPTO` / `BTC/USD`, currency `USD` |
 
-- **Which API a ticker goes to is decided by how it is written**: a pair
-  (`GRAM/USD`) is a coin, anything else is a stock — see "Ticker format".
+- **Which API a ticker goes to**: a pair (`GRAM/USD`) is a coin; a stock goes
+  to API Ninjas only when its market is `US` — see "Markets".
 - **A dollar coin pair is asked for against USDT** — the owner's rule: "USD is
   USDT in that case". `BTC/USD` → `BTCUSDT`.
 - **A US ticker is sent without its suffix** (`VEA.US` → `VEA`); any other
@@ -207,12 +263,13 @@ the service's only outbound dependency until KASE prices were added on
   spelling for non-US listings.
 - **A quote only values a holding in the same currency.** A stock the API
   quotes in GBP, held in a USD account, gets no value rather than a wrong one.
-- **What is fetched:** every ticker anyone still holds in a non-KZT account,
-  and every currency other than KZT that any live account is in. Rates are
-  fetched for all account types, not only investment ones, so Phase 6 can use
-  them.
-- **Holdings in a KZT account are never sent**, because the answer is known to
-  be "unknown" and would cost a call a day — see below.
+- **What is fetched:** every `US` stock anyone still holds, whatever the
+  account's currency; every coin held in a non-KZT account; and every currency
+  other than KZT that any live account is in. Rates are fetched for all account
+  types, not only investment ones, so Phase 6 can use them.
+- **KASE and AIX stocks are never sent**, and neither are coins in a KZT
+  account, because the answer is known to be "unknown" and would cost a call a
+  day — see below.
 
 ### What the real API returned (2026-10-09, free plan)
 
@@ -235,19 +292,25 @@ left KASE unpriced (2026-10-09), then on 2026-10-13 found a source for it:
 
 ### KASE
 
-Stocks held in a KZT account are priced by the Kazakhstan Stock Exchange's own
-site, since 2026-10-13.
+Stocks on market `KASE` are priced by the Kazakhstan Stock Exchange's own
+site, since 2026-10-13 (until `V15`: every stock in a KZT account).
 
 - **Call:** `GET https://kase.kz/api/instruments/securities/{TICKER}/`, the
   JSON endpoint kase.kz's pages load. No key. The ticker is sent as stored
-  (`HSBK`, `KZTO`, `KASXF`); an unknown one is a 404.
+  (`HSBK`, `KZTO`, `KASXF`); an unknown one is a 404. Case does not matter to
+  it, and its `code` field is its own spelling (`HSBKB2` answers as `HSBKb2`).
+  Its search (`?search=`) shows how many codes it has: bonds like `HSBKb2`
+  (USD), `HSBK-12.25`, `HSBKe5_USD` — hence the wider ticker format.
+- **Asked on entry** too: the same call, for `code` and `currency_type`. A
+  blank `currency_type` (some listings have one) is "not known".
 - **What is stored:** `close_price` (the last deal, `price`, when there is no
-  close) in `currency_type`, as a `STOCK` quote with exchange `KASE` — the
-  same `market_quotes` row a US stock gets, so holdings, totals and `unpriced`
-  pick it up with no other change. A security KASE quotes in another currency
-  than the account's gets no value, by the existing same-currency rule.
-- **What is asked for:** every stock (never a coin pair) anyone holds in a KZT
-  account.
+  close) in `currency_type`, as a `STOCK` quote with market and exchange
+  `KASE` — the same `market_quotes` row a US stock gets, so holdings, totals
+  and `unpriced` pick it up with no other change.
+- **What is asked for:** every stock anyone holds on `KASE`, in any account.
+- Some listings have no price at all: `CORE_KZ` (Solidcore, main market AIX)
+  came back with `close_price` and `price` null on 2026-12-08, so it counts as
+  `failed` and shows cost only. On AIX the same share is priced.
 - **When:** a scheduled run at **18:30 Almaty** (`app.market-data.
   kase-refresh-cron`), after the trading day, which always fetches and so
   replaces a price taken earlier that day with the close. The 08:00 run, the
@@ -269,15 +332,36 @@ warning in the log), the refresh still answers 200, and the holding keeps its
 last stored price with its `priceAsOf`, or shows cost only if it never had
 one. Checked on 2026-10-13 by pointing the client at a dead address.
 
+### AIX
+
+Stocks on market `AIX` are priced by the Astana International Exchange's own
+market-watch backend, since 2026-12-08 — the endpoint the owner gave.
+
+- **Call:** `GET https://market-backend.aixkz.com/api/table/mw-main-records?search={TICKER}`
+  (`app.market-data.aix-base-url`). No key. It is a search, case ignored, over
+  code and issuer: `CORE` answers both `CORE` (USD) and `CORE.K` (KZT), so the
+  row whose `secCode` equals the ticker, case aside, is the one used. An
+  unknown ticker is `[]`, not a 404 — "not listed" either way.
+- **What is stored:** `icp`, the closing price (`lastTrade` when there is
+  none), in the row's `currency`, as a `STOCK` quote with market and exchange
+  `AIX`. On 2026-12-08: `CORE` 9.70 USD, `CORE.K` 4 636.60 KZT (no `icp`).
+- **Asked on entry** for `secCode` and `currency`, like KASE.
+- **When, how often, and what failure does:** exactly as KASE — the 18:30 run
+  asks both exchanges, nothing at the weekend once a Friday price is held, no
+  cap, works without `API_NINJAS_KEY`, and it **must not be depended on**: an
+  undocumented endpoint, each ticker failing on its own.
+
 ### Renaming a ticker
 
 An asset can change its name (TON → GRAM), and a price is looked up by ticker,
 so `POST /api/v1/accounts/{id}/holdings/rename` with `{"from": "TON/USD",
 "to": "GRAM/USD"}` rewrites the ticker on **every** trade of it in that
 account in one step — one at a time would split the holding in two. Owner
-only. `to` must be in the account's ticker format; `from` is matched as
-written, so rows that predate the format can still be renamed. A `to` already
-traded in the account is a 409: merging two histories could not be undone by
+only. The holding stays on its market: `to` must be in that market's format,
+and on KASE and AIX the market is asked about it, as on entry. `from` is
+matched as written, case aside, so rows that predate the format can still be
+renamed; one held on two markets in the account is a 409. A `to` already
+traded on that market in the account is a 409: merging two histories could not be undone by
 renaming back. It answers with the account's holdings. The new name has no
 price until the next refresh.
 
@@ -322,14 +406,16 @@ API Ninjas' own free-plan limits are 3,000 requests a month and 100 an hour;
 
 ### Storage and failure
 
-`market_quotes` holds the **latest** quote per symbol, overwritten on each
-refresh — no price history (a trend is Phase 6's job, and it snapshots totals).
+`market_quotes` holds the **latest** quote per kind, market and symbol
+(`market` null for rates and coins, and on stock quotes stored before `V15`,
+which are read as `KASE` when their exchange says so and `US` otherwise, and
+get their market on the next fetch), overwritten on each refresh — no price history (a trend is Phase 6's job, and it snapshots totals).
 A failed call, an unknown symbol or an answer with no price leaves the previous
 quote in place: stale and dated beats absent. Every holding carries
 `priceAsOf` so staleness is visible.
 
 With no `API_NINJAS_KEY` API Ninjas is off: it is never called, the refresh
-reports `configured: false`, and everything but KASE stocks reports cost only.
+reports `configured: false`, and everything but KASE and AIX stocks reports cost only.
 
 **Plan terms:** the API Ninjas pricing page lists the free plan as
 non-commercial, attribution required, and "data caching not allowed". Storing
@@ -353,8 +439,8 @@ exchange rate moving as well as the price.
 `totalsByCurrency` rows gain `value`, `valueKzt`, `gain`, `gainKzt` and
 `unpriced`; the response gains `totalValueKzt`, `totalGainKzt` and `unpriced`.
 **The market totals cover only the holdings that have a price, and `unpriced`
-counts the ones left out.** Some holdings are never priced (TON, the KZT
-broker account), and they must not blank the total for everything else. Two
+counts the ones left out.** Some holdings are never priced (TON, a KASE listing
+with no price), and they must not blank the total for everything else. Two
 consequences the frontend has to respect:
 
 - when `unpriced > 0`, show that the value is partial — "N holdings not priced";
@@ -365,6 +451,7 @@ A market total is null only when nothing in it is priced.
 
 | Method | Path                           | Purpose |
 |--------|--------------------------------|---------|
+| GET    | `/api/v1/market-data/markets`  | the markets a stock can be bought on, `{code, name, currency}` |
 | GET    | `/api/v1/market-data/rates`    | latest KZT rate per currency, with `fetchedAt` |
 | POST   | `/api/v1/market-data/refresh`  | fetch now; returns `{configured, updated, upToDate, failed, overBudget}` |
 

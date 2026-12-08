@@ -1,6 +1,7 @@
 package com.familyfinance.crm.dto
 
 import com.familyfinance.crm.domain.AccountType
+import com.familyfinance.crm.domain.Market
 import jakarta.validation.constraints.NotBlank
 import jakarta.validation.constraints.Size
 import java.math.BigDecimal
@@ -12,7 +13,7 @@ data class RenameTickerRequest(
     @field:NotBlank(message = "must not be blank")
     @field:Size(max = 32, message = "must be at most 32 characters")
     val from: String,
-    /** The new ticker, in the format the account requires. */
+    /** The new ticker, in the format the holding's market requires; the market is asked about it. */
     @field:NotBlank(message = "must not be blank")
     @field:Size(max = 32, message = "must be at most 32 characters")
     val to: String,
@@ -25,6 +26,8 @@ data class RenameTickerRequest(
  */
 data class HoldingResponse(
     val ticker: String,
+    /** Where it trades and is priced; null for a coin. */
+    val market: Market?,
     val accountId: UUID,
     val accountName: String,
     val accountType: AccountType,

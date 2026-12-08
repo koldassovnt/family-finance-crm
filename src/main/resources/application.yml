@@ -51,8 +51,10 @@ app:
     base-url: https://api.api-ninjas.com
     daily-limit: 30
     refresh-cron: "0 0 8 * * *"
-    # Stocks held in a KZT account come from KASE's own site: no key, no quota.
+    # Stocks on KASE and AIX come from the exchanges' own sites: no key, no quota.
     kase-base-url: https://kase.kz
+    aix-base-url: https://market-backend.aixkz.com
+    # After KASE and AIX close; asks both.
     kase-refresh-cron: "0 30 18 * * *"
   # The Telegram bot's shared secret, sent as X-Bot-Token. Blank = bot refused.
   bot:

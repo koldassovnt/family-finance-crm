@@ -3,6 +3,7 @@ package com.familyfinance.crm.service
 import com.familyfinance.crm.account
 import com.familyfinance.crm.domain.Account
 import com.familyfinance.crm.domain.AccountType
+import com.familyfinance.crm.domain.Market
 import com.familyfinance.crm.domain.MarketQuote
 import com.familyfinance.crm.domain.QuoteKind
 import com.familyfinance.crm.dto.toInvestmentsResponse
@@ -60,16 +61,52 @@ class ValuationTest {
     fun `a KZT account needs no rate`() {
         val kztBroker = account(owner, currency = "KZT", type = AccountType.BROKER)
 
-        val valued = QuoteBook(listOf(stock("KSPI", "600", currency = "KZT"))).value(holding(kztBroker, "KSPI"))
+        val quotes = QuoteBook(listOf(stock("KSPI", "600", currency = "KZT", market = Market.KASE)))
+
+        val valued = quotes.value(holding(kztBroker, "KSPI", Market.KASE))
 
         assertEquals(BigDecimal("1200.0000"), valued.valueKzt)
+    }
+
+    @Test
+    fun `a ticker on two markets is priced from its own market`() {
+        val kztBroker = account(owner, currency = "KZT", type = AccountType.BROKER)
+        val quotes =
+            QuoteBook(
+                listOf(
+                    stock("HSBK", "379", currency = "KZT", market = Market.KASE),
+                    stock("HSBK", "378", currency = "KZT", market = Market.AIX),
+                ),
+            )
+
+        val valued = quotes.value(holding(kztBroker, "HSBK", Market.AIX))
+
+        assertEquals(BigDecimal("378"), valued.price)
+    }
+
+    @Test
+    fun `a KASE quote stored before markets existed still prices a KASE holding`() {
+        val kztBroker = account(owner, currency = "KZT", type = AccountType.BROKER)
+        val stored =
+            MarketQuote(
+                kind = QuoteKind.STOCK,
+                symbol = "HSBK",
+                price = BigDecimal("379"),
+                currency = "KZT",
+                fetchedAt = fetchedAt,
+                exchange = "KASE",
+            )
+
+        val valued = QuoteBook(listOf(stored)).value(holding(kztBroker, "HSBK", Market.KASE))
+
+        assertEquals(BigDecimal("379"), valued.price)
     }
 
     @Test
     fun `a coin pair is priced from the crypto quote even in an account typed as a broker`() {
         val quotes = QuoteBook(listOf(quote(QuoteKind.CRYPTO, "BTC/USD", "60000", "USD")))
 
-        val valued = quotes.value(holding(usdBroker, "BTC/USD"))
+        val valued = quotes.value(holding(usdBroker, "BTC/USD", market = null))
 
         assertEquals(BigDecimal("120000.0000"), valued.value)
     }
@@ -112,9 +149,11 @@ class ValuationTest {
     private fun holding(
         account: Account,
         ticker: String,
+        market: Market? = Market.US,
     ) = Holding(
         account = account,
         ticker = ticker,
+        market = market,
         quantity = BigDecimal("2"),
         cost = BigDecimal("1000.0000"),
         costKzt = BigDecimal("480000.0000"),
@@ -124,7 +163,8 @@ class ValuationTest {
         ticker: String,
         price: String,
         currency: String = "USD",
-    ) = quote(QuoteKind.STOCK, ticker, price, currency)
+        market: Market = Market.US,
+    ) = quote(QuoteKind.STOCK, ticker, price, currency).apply { this.market = market }
 
     private fun rate(
         currency: String,

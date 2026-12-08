@@ -5,6 +5,7 @@ import com.familyfinance.crm.category
 import com.familyfinance.crm.domain.Account
 import com.familyfinance.crm.domain.AccountType
 import com.familyfinance.crm.domain.CategoryKind
+import com.familyfinance.crm.domain.Market
 import com.familyfinance.crm.domain.MarketQuote
 import com.familyfinance.crm.domain.QuoteKind
 import com.familyfinance.crm.domain.ShareAccess
@@ -59,6 +60,7 @@ class TransactionServiceImplTest {
 
     init {
         every { transactionRepository.save(any<Transaction>()) } answers { firstArg<Transaction>().withId() }
+        every { marketDataService.lookUp(any(), any()) } returns Listing.Unknown
     }
 
     @Test
@@ -797,6 +799,142 @@ class TransactionServiceImplTest {
         }
     }
 
+    // Markets: a stock may only be bought from an account in the currency it is quoted in.
+
+    @Test
+    fun `a KASE share quoted in dollars can be bought from a USD account`() {
+        val broker = account(owner, balance = "1000", currency = "USD", type = AccountType.BROKER)
+        every { marketDataService.lookUp(Market.KASE, "CORE_KZ") } returns Listing.Found(code = "CORE_KZ", currency = "USD")
+
+        val trade =
+            trade(broker, TradeSide.BUY, quantity = "1", unitPrice = "10", ticker = "CORE_KZ", exchangeRate = "500", market = Market.KASE)
+
+        assertEquals("CORE_KZ" to Market.KASE, trade.ticker to trade.market)
+    }
+
+    @Test
+    fun `a KASE share quoted in dollars cannot be bought from a KZT account`() {
+        val broker = account(owner, balance = "100000", type = AccountType.BROKER)
+        every { marketDataService.lookUp(Market.KASE, "CORE_KZ") } returns Listing.Found(code = "CORE_KZ", currency = "USD")
+
+        val error =
+            assertThrows<ValidationException> {
+                trade(broker, TradeSide.BUY, quantity = "1", unitPrice = "5000", ticker = "CORE_KZ", market = Market.KASE)
+            }
+
+        assertEquals(setOf("ticker"), error.fieldErrors.keys)
+    }
+
+    @Test
+    fun `a US stock cannot be bought from a KZT account`() {
+        val broker = account(owner, balance = "100000", type = AccountType.BROKER)
+
+        val error =
+            assertThrows<ValidationException> {
+                trade(broker, TradeSide.BUY, quantity = "1", unitPrice = "30000", ticker = "VWO.US", market = Market.US)
+            }
+
+        assertEquals(setOf("market"), error.fieldErrors.keys)
+    }
+
+    @Test
+    fun `a ticker is stored as its market spells it`() {
+        val broker = account(owner, balance = "1000", currency = "USD", type = AccountType.BROKER)
+        every { marketDataService.lookUp(Market.KASE, "hsbkb2") } returns Listing.Found(code = "HSBKb2", currency = "USD")
+
+        val trade =
+            trade(broker, TradeSide.BUY, quantity = "1", unitPrice = "100", ticker = "hsbkb2", exchangeRate = "500", market = Market.KASE)
+
+        assertEquals("HSBKb2", trade.ticker)
+    }
+
+    @Test
+    fun `rejects a ticker its market does not list`() {
+        val broker = account(owner, balance = "1000", type = AccountType.BROKER)
+        every { marketDataService.lookUp(Market.AIX, "NOPE") } returns Listing.NotListed
+
+        assertThrows<ValidationException> {
+            trade(broker, TradeSide.BUY, quantity = "1", unitPrice = "10", ticker = "NOPE", market = Market.AIX)
+        }
+    }
+
+    @Test
+    fun `a market that cannot be asked does not block the trade`() {
+        val broker = account(owner, balance = "1000", type = AccountType.BROKER)
+
+        val trade = trade(broker, TradeSide.BUY, quantity = "1", unitPrice = "10", ticker = "CORE.K", market = Market.AIX)
+
+        assertEquals("CORE.K" to Market.AIX, trade.ticker to trade.market)
+    }
+
+    @Test
+    fun `a trade sent without a market is stored on the market its ticker implies`() {
+        val broker = account(owner, balance = "1000", type = AccountType.BROKER)
+
+        val trade = trade(broker, TradeSide.BUY, quantity = "1", unitPrice = "10", ticker = "hsbk")
+
+        assertEquals("HSBK" to Market.KASE, trade.ticker to trade.market)
+    }
+
+    @Test
+    fun `an old client's plain KZT ticker is still checked against KASE's currency`() {
+        val broker = account(owner, balance = "100000", type = AccountType.BROKER)
+        every { marketDataService.lookUp(Market.KASE, "HSBKE1") } returns Listing.Found(code = "HSBKe1", currency = "USD")
+
+        assertThrows<ValidationException> { trade(broker, TradeSide.BUY, quantity = "1", unitPrice = "10", ticker = "HSBKE1") }
+    }
+
+    @Test
+    fun `a sale is matched to the holding on its own market`() {
+        val broker = account(owner, balance = "0", type = AccountType.BROKER)
+        val onKase = trade(broker, TradeSide.OPENING, quantity = "10", unitPrice = "100", ticker = "HSBK", market = Market.KASE)
+        every { transactionRepository.findTradesByAccount(broker) } returns listOf(onKase)
+
+        val error =
+            assertThrows<ValidationException> {
+                trade(broker, TradeSide.SELL, quantity = "1", unitPrice = "100", ticker = "HSBK", market = Market.AIX)
+            }
+
+        assertEquals(setOf("quantity"), error.fieldErrors.keys)
+    }
+
+    @Test
+    fun `rejects a market on a coin`() {
+        val crypto = account(owner, balance = "1000", currency = "USD", type = AccountType.CRYPTO)
+
+        val error =
+            assertThrows<ValidationException> {
+                trade(crypto, TradeSide.BUY, quantity = "1", unitPrice = "10", ticker = "BTC/USD", exchangeRate = "500", market = Market.US)
+            }
+
+        assertEquals(setOf("market"), error.fieldErrors.keys)
+    }
+
+    @Test
+    fun `rejects a market on an expense`() {
+        val account = account(owner, balance = "100")
+        every { accountService.getOwnedBy(account.idValue, owner) } returns account
+
+        val error =
+            assertThrows<ValidationException> {
+                service.create(owner, request(TransactionType.EXPENSE, "50", account.idValue).copy(market = Market.KASE))
+            }
+
+        assertEquals(setOf("market"), error.fieldErrors.keys)
+    }
+
+    @Test
+    fun `moving a trade to another market asks that market about its ticker`() {
+        val broker = account(owner, balance = "1000", type = AccountType.BROKER)
+        val trade = trade(broker, TradeSide.BUY, quantity = "1", unitPrice = "100", ticker = "HSBK", market = Market.KASE)
+        every { transactionRepository.findTradesByAccount(broker) } returns listOf(trade)
+        every { marketDataService.lookUp(Market.AIX, "HSBK") } returns Listing.Found(code = "HSBK", currency = "KZT")
+
+        service.update(trade.idValue, owner, UpdateTransactionRequest(market = Market.AIX))
+
+        verify(exactly = 1) { marketDataService.lookUp(Market.AIX, "HSBK") }
+    }
+
     private fun trade(
         account: Account,
         side: TradeSide,
@@ -804,10 +942,11 @@ class TransactionServiceImplTest {
         unitPrice: String,
         ticker: String = "VOO",
         exchangeRate: String? = null,
+        market: Market? = null,
     ): Transaction {
         every { accountService.getOwnedBy(account.idValue, owner) } returns account
         return service
-            .create(owner, tradeRequest(account, side, quantity, unitPrice, ticker, exchangeRate))
+            .create(owner, tradeRequest(account, side, quantity, unitPrice, ticker, exchangeRate).copy(market = market))
             .also { every { transactionRepository.findDetailedById(it.idValue) } returns it }
     }
 

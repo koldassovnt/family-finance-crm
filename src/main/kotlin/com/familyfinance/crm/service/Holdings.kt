@@ -1,6 +1,7 @@
 package com.familyfinance.crm.service
 
 import com.familyfinance.crm.domain.Account
+import com.familyfinance.crm.domain.Market
 import com.familyfinance.crm.domain.QuoteKind
 import com.familyfinance.crm.domain.TradeSide
 import com.familyfinance.crm.domain.Transaction
@@ -8,7 +9,7 @@ import java.math.BigDecimal
 import java.math.RoundingMode
 
 /**
- * What one account holds of one ticker, derived from its trades and never
+ * What one account holds of one ticker on one market, derived from its trades and never
  * stored — a stored quantity could drift from the history that explains it.
  * [cost] is what the units still held were bought for, in the account's
  * currency; [costKzt] is the same at each purchase's own rate.
@@ -16,6 +17,8 @@ import java.math.RoundingMode
 data class Holding(
     val account: Account,
     val ticker: String,
+    /** Where it trades, which is where its price comes from; null for a coin. */
+    val market: Market?,
     val quantity: BigDecimal,
     val cost: BigDecimal,
     val costKzt: BigDecimal,
@@ -34,7 +37,7 @@ data class Holding(
 }
 
 /**
- * Replays [trades] into holdings, one per account and ticker. Cost is a
+ * Replays [trades] into holdings, one per account, market and ticker. Cost is a
  * weighted average: a sale takes its share of the cost with it and leaves the
  * average price of what remains unchanged. A position sold down to nothing is
  * dropped.
@@ -53,12 +56,19 @@ fun holdingsOf(trades: List<Transaction>): List<Holding> =
  */
 fun positionsOf(trades: List<Transaction>): List<Holding> =
     trades
-        .groupBy { it.account to it.tradeTicker() }
+        .groupBy { Triple(it.account, marketOf(it), it.tradeTicker()) }
         .map { (key, rows) ->
-            val (account, ticker) = key
-            rows.fold(Holding(account, ticker, BigDecimal.ZERO, BigDecimal.ZERO, BigDecimal.ZERO)) { held, trade ->
-                held.after(trade)
-            }
+            val (account, market, ticker) = key
+            val empty =
+                Holding(
+                    account = account,
+                    ticker = ticker,
+                    market = market,
+                    quantity = BigDecimal.ZERO,
+                    cost = BigDecimal.ZERO,
+                    costKzt = BigDecimal.ZERO,
+                )
+            rows.fold(empty) { held, trade -> held.after(trade) }
         }
 
 private fun Holding.after(trade: Transaction): Holding {

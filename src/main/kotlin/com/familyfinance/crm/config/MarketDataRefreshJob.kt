@@ -24,10 +24,10 @@ class MarketDataRefreshJob(
         marketDataService.refresh()
     }
 
-    /** KASE's closing prices, once the exchange has closed for the day. */
+    /** KASE's and AIX's closing prices, once both exchanges have closed for the day. */
     @Scheduled(cron = "\${app.market-data.kase-refresh-cron}", zone = "\${app.timezone}")
-    fun refreshLocalExchange() {
-        marketDataService.refreshLocalExchange()
+    fun refreshLocalMarkets() {
+        marketDataService.refreshLocalMarkets()
     }
 
     /**

@@ -3,6 +3,7 @@ package com.familyfinance.crm.service
 import com.familyfinance.crm.account
 import com.familyfinance.crm.domain.Account
 import com.familyfinance.crm.domain.AccountType
+import com.familyfinance.crm.domain.Market
 import com.familyfinance.crm.domain.ShareAccess
 import com.familyfinance.crm.domain.TradeSide
 import com.familyfinance.crm.domain.Transaction
@@ -30,13 +31,46 @@ class InvestmentServiceImplTest {
     private val transactionRepository = mockk<TransactionRepository>()
     private val quoteRepository = mockk<MarketQuoteRepository>()
     private val accountService = mockk<AccountService>()
-    private val service = InvestmentServiceImpl(transactionRepository, quoteRepository, accountService)
+    private val marketDataService = mockk<MarketDataService>()
+    private val service =
+        InvestmentServiceImpl(
+            transactionRepository = transactionRepository,
+            quoteRepository = quoteRepository,
+            accountService = accountService,
+            marketDataService = marketDataService,
+        )
 
     private val owner = user()
     private val viewer = user(email = "viewer@example.com")
 
     init {
         every { quoteRepository.findAll() } returns emptyList()
+        every { marketDataService.lookUp(any(), any()) } returns Listing.Unknown
+    }
+
+    @Test
+    fun `a rename keeps the holding on its market, under the name the market gives`() {
+        val broker = account(owner, currency = "KZT", type = AccountType.BROKER)
+        val trades = listOf(opening(broker, "HSBK"))
+        every { accountService.getOwnedBy(broker.idValue, owner) } returns broker
+        every { transactionRepository.findTradesByAccount(broker) } returns trades
+        every { marketDataService.lookUp(Market.KASE, "hsbkb2") } returns Listing.Found(code = "HSBKb2", currency = "KZT")
+
+        service.renameTicker(broker.idValue, owner, RenameTickerRequest(from = "HSBK", to = "hsbkb2"))
+
+        assertEquals("HSBKb2" to Market.KASE, trades.single().let { it.ticker to it.market })
+    }
+
+    @Test
+    fun `a rename onto a name the holding's market does not list is rejected`() {
+        val broker = account(owner, currency = "KZT", type = AccountType.BROKER)
+        every { accountService.getOwnedBy(broker.idValue, owner) } returns broker
+        every { transactionRepository.findTradesByAccount(broker) } returns listOf(opening(broker, "HSBK"))
+        every { marketDataService.lookUp(Market.KASE, "GONE") } returns Listing.NotListed
+
+        assertThrows<ValidationException> {
+            service.renameTicker(broker.idValue, owner, RenameTickerRequest(from = "HSBK", to = "GONE"))
+        }
     }
 
     @Test
@@ -107,6 +141,7 @@ class InvestmentServiceImplTest {
     fun `a rename must use the format the account requires`() {
         val exchange = account(owner, currency = "USD", type = AccountType.CRYPTO)
         every { accountService.getOwnedBy(exchange.idValue, owner) } returns exchange
+        every { transactionRepository.findTradesByAccount(exchange) } returns listOf(opening(exchange, "TON/USD"))
 
         assertThrows<ValidationException> {
             service.renameTicker(exchange.idValue, owner, RenameTickerRequest(from = "TON/USD", to = "GRAM"))

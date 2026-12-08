@@ -23,6 +23,8 @@ interface KaseClient {
 
 /** Nullable throughout, so a changed or partial answer reads as "no price" instead of failing to parse. */
 data class KaseSecurity(
+    /** KASE's own spelling of the ticker: it answers `hsbk` as `HSBK`, `HSBKB2` as `HSBKb2`. */
+    val code: String? = null,
     /** The day's closing price; the one stored. */
     @JsonProperty("close_price")
     val closePrice: BigDecimal? = null,

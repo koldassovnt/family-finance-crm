@@ -1,10 +1,13 @@
 package com.familyfinance.crm.service
 
+import com.familyfinance.crm.client.AixClient
+import com.familyfinance.crm.client.AixRecord
 import com.familyfinance.crm.client.ApiNinjasClient
 import com.familyfinance.crm.client.KaseClient
 import com.familyfinance.crm.config.AppProperties
 import com.familyfinance.crm.domain.BASE_CURRENCY
 import com.familyfinance.crm.domain.CURRENCY_CODE_LENGTH
+import com.familyfinance.crm.domain.Market
 import com.familyfinance.crm.domain.MarketDataUsage
 import com.familyfinance.crm.domain.MarketQuote
 import com.familyfinance.crm.domain.QuoteKind
@@ -39,6 +42,7 @@ import kotlin.concurrent.withLock
 class MarketDataServiceImpl(
     private val client: ApiNinjasClient,
     private val kaseClient: KaseClient,
+    private val aixClient: AixClient,
     private val quoteRepository: MarketQuoteRepository,
     private val usageRepository: MarketDataUsageRepository,
     private val transactionRepository: TransactionRepository,
@@ -51,7 +55,7 @@ class MarketDataServiceImpl(
 
     // A caller that waits on the lock finds the first run's quotes and count
     // already saved, so its own run asks only for what is still missing.
-    // Without an API key only KASE, which needs none, is asked.
+    // Without an API key only KASE and AIX, which need none, are asked.
     override fun refresh(): MarketRefreshResponse =
         refreshLock.withLock {
             val holdings = holdingsOf(transactionRepository.findAllTrades())
@@ -61,12 +65,12 @@ class MarketDataServiceImpl(
                 } else {
                     emptyList()
                 }
-            report(fromApiNinjas + refreshLocalExchange(holdings, afterClose = false))
+            report(fromApiNinjas + refreshLocalMarkets(holdings, afterClose = false))
         }
 
-    override fun refreshLocalExchange(): MarketRefreshResponse =
+    override fun refreshLocalMarkets(): MarketRefreshResponse =
         refreshLock.withLock {
-            report(refreshLocalExchange(holdingsOf(transactionRepository.findAllTrades()), afterClose = true))
+            report(refreshLocalMarkets(holdingsOf(transactionRepository.findAllTrades()), afterClose = true))
         }
 
     private fun report(outcomes: List<Outcome>) =
@@ -80,52 +84,109 @@ class MarketDataServiceImpl(
 
     override fun rates(): List<MarketQuote> = quoteRepository.findAllByKindOrderBySymbol(QuoteKind.CURRENCY)
 
+    override fun lookUp(
+        market: Market,
+        ticker: String,
+    ): Listing =
+        try {
+            when (market) {
+                Market.US -> {
+                    Listing.Unknown
+                }
+
+                Market.KASE -> {
+                    kaseClient
+                        .security(
+                            ticker,
+                        ).let { Listing.Found(code = spelling(it.code, ticker), currency = currencyCode(it.currencyType)) }
+                }
+
+                Market.AIX -> {
+                    aixRecord(ticker)?.let { Listing.Found(code = spelling(it.secCode, ticker), currency = currencyCode(it.currency)) }
+                        ?: Listing.NotListed
+                }
+            }
+        } catch (_: FeignException.NotFound) {
+            Listing.NotListed
+        } catch (e: FeignException) {
+            log.warn("Could not ask {} about {}: HTTP {} {}", market, ticker, e.status(), e.message)
+            Listing.Unknown
+        }
+
     /** What is worth an API Ninjas call: assets someone still holds, and currencies some account is in. */
     private fun wantedSymbols(holdings: List<Holding>): Map<QuoteKind, Set<String>> =
         mapOf(
             QuoteKind.CURRENCY to accountRepository.findActiveCurrencies().filterNot(::isBaseCurrency).toSet(),
-            QuoteKind.STOCK to holdings.tickersOf(QuoteKind.STOCK),
-            QuoteKind.CRYPTO to holdings.tickersOf(QuoteKind.CRYPTO),
+            QuoteKind.STOCK to holdings.tickersOn(Market.US).toSet(),
+            QuoteKind.CRYPTO to holdings.coinsPricedByApiNinjas(),
         )
 
     /**
-     * Stocks held in a KZT account are priced by KASE itself. No key and no
-     * quota, so no cap; the once-a-day rule still applies, except to the run
-     * [afterClose], which exists to replace whatever was fetched earlier in
-     * the day with the closing price. KASE does not trade at the weekend, so
-     * then a price from Friday on is kept, after the close too.
+     * Stocks traded on KASE and AIX are priced by the exchanges themselves. No
+     * key and no quota, so no cap; the once-a-day rule still applies, except
+     * to the run [afterClose], which exists to replace whatever was fetched
+     * earlier in the day with the closing price. Neither trades at the
+     * weekend, so then a price from Friday on is kept, after the close too.
      *
-     * KASE's endpoint is undocumented and may vanish: every ticker fails on
+     * Both endpoints are undocumented and may vanish: every ticker fails on
      * its own, and a failure only leaves the holding with its previous price.
      */
-    private fun refreshLocalExchange(
+    private fun refreshLocalMarkets(
         holdings: List<Holding>,
         afterClose: Boolean,
     ): List<Outcome> {
-        val known = quoteRepository.findAllByKindOrderBySymbol(QuoteKind.STOCK).associateBy { it.symbol }
+        val stocks = quoteRepository.findAllByKindOrderBySymbol(QuoteKind.STOCK)
         val today = LocalDate.now(clock)
-        val replaceToday = afterClose && today.dayOfWeek in KASE_TRADING_DAYS
-        val currentSince = lastOf(KASE_TRADING_DAYS, onOrBefore = today)
-        return holdings.localExchangeTickers().map { ticker ->
-            if (!replaceToday && known[ticker].isFromOrAfter(currentSince)) {
-                Outcome.UP_TO_DATE
-            } else {
-                fetchAndStore(QuoteKind.STOCK, ticker, known[ticker]) { fetchFromKase(ticker) }
+        val replaceToday = afterClose && today.dayOfWeek in LOCAL_TRADING_DAYS
+        val currentSince = lastOf(LOCAL_TRADING_DAYS, onOrBefore = today)
+        return LOCAL_MARKETS.flatMap { market ->
+            val known = stocks.filter { marketOf(it) == market }.associateBy { it.symbol }
+            holdings.tickersOn(market).map { ticker ->
+                if (!replaceToday && known[ticker].isFromOrAfter(currentSince)) {
+                    Outcome.UP_TO_DATE
+                } else {
+                    fetchAndStore(QuoteKind.STOCK, market, ticker, known[ticker]) { fetchFromLocalMarket(market, ticker) }
+                }
             }
         }
     }
 
-    private fun fetchFromKase(ticker: String): Fetched? {
-        val security = kaseClient.security(ticker)
-        val price = security.closePrice ?: security.price
-        return price?.let { security.currencyType?.let { currency -> Fetched(it, currency.uppercase(), KASE) } }
-    }
+    private fun fetchFromLocalMarket(
+        market: Market,
+        ticker: String,
+    ): Fetched? =
+        when (market) {
+            Market.KASE -> {
+                val security = kaseClient.security(ticker)
+                (security.closePrice ?: security.price)?.let { price ->
+                    security.currencyType?.let { Fetched(price, it.uppercase(), market.name) }
+                }
+            }
+
+            Market.AIX -> {
+                aixRecord(ticker)?.let { record ->
+                    (record.icp ?: record.lastTrade)?.let { price ->
+                        record.currency?.let { Fetched(price, it.uppercase(), market.name) }
+                    }
+                }
+            }
+
+            Market.US -> {
+                error("US stocks are priced by API Ninjas, under its daily cap")
+            }
+        }
+
+    /** AIX answers a search, so the ticker's own row is picked out of it. */
+    private fun aixRecord(ticker: String): AixRecord? =
+        aixClient.records(ticker).firstOrNull { it.secCode.equals(ticker, ignoreCase = true) }
 
     private fun refreshKind(
         kind: QuoteKind,
         symbols: Set<String>,
     ): List<Outcome> {
-        val known = quoteRepository.findAllByKindOrderBySymbol(kind).associateBy { it.symbol }
+        val market = apiNinjasMarket(kind)
+        val known =
+            quoteRepository.findAllByKindOrderBySymbol(kind).filter { marketOf(it) == market }.associateBy { it.symbol }
         val today = LocalDate.now(clock)
         val usage = usageRepository.findByKindAndDay(kind, today) ?: MarketDataUsage(kind = kind, day = today, calls = 0)
         val currentSince =
@@ -149,7 +210,7 @@ class MarketDataServiceImpl(
                     // Counted before the call: a request that fails still spent quota.
                     usage.calls += 1
                     usageRepository.save(usage)
-                    fetchAndStore(kind, symbol, known[symbol]) { fetch(kind, symbol) }
+                    fetchAndStore(kind, market, symbol, known[symbol]) { fetch(kind, symbol) }
                 }
             }
     }
@@ -158,6 +219,7 @@ class MarketDataServiceImpl(
 
     private fun fetchAndStore(
         kind: QuoteKind,
+        market: Market?,
         symbol: String,
         existing: MarketQuote?,
         fetch: () -> Fetched?,
@@ -178,6 +240,8 @@ class MarketDataServiceImpl(
                 price = fetched.price
                 currency = fetched.currency
                 exchange = fetched.exchange
+                // A quote stored before markets existed gets the one it was found under.
+                this.market = market
                 fetchedAt = clock.instant()
             } ?: MarketQuote(
                 kind = kind,
@@ -185,6 +249,7 @@ class MarketDataServiceImpl(
                 price = fetched.price,
                 currency = fetched.currency,
                 exchange = fetched.exchange,
+                market = market,
                 fetchedAt = clock.instant(),
             )
         quoteRepository.save(quote)
@@ -223,17 +288,32 @@ class MarketDataServiceImpl(
     private enum class Outcome { UPDATED, UP_TO_DATE, FAILED, OVER_BUDGET }
 }
 
-/**
- * Holdings in a KZT account are left out: API Ninjas covers neither the local
- * exchange nor KZT-quoted coins, so asking would spend a call every day on an
- * answer that is always "unknown". Checked with a real key on 2026-10-09.
- */
-private fun List<Holding>.tickersOf(kind: QuoteKind): Set<String> =
-    filter { it.quoteKind == kind && !isBaseCurrency(it.currency) }.map { it.ticker }.toSet()
+/** The stocks held on [market], each once. */
+private fun List<Holding>.tickersOn(market: Market): List<String> = filter { it.market == market }.map { it.ticker }.distinct().sorted()
 
-/** What KASE is asked for instead: the stocks, never the coins, of a KZT account. */
-private fun List<Holding>.localExchangeTickers(): List<String> =
-    filter { it.quoteKind == QuoteKind.STOCK && isBaseCurrency(it.currency) }.map { it.ticker }.distinct().sorted()
+/**
+ * Coins held in a KZT account are left out: API Ninjas does not cover
+ * KZT-quoted coins, so asking would spend a call every day on an answer that
+ * is always "unknown". Checked with a real key on 2026-10-09.
+ */
+private fun List<Holding>.coinsPricedByApiNinjas(): Set<String> =
+    filter { it.quoteKind == QuoteKind.CRYPTO && !isBaseCurrency(it.currency) }.map { it.ticker }.toSet()
+
+/** The market an API Ninjas quote of [kind] is stored under: `US` for a stock, none for a coin or a rate. */
+private fun apiNinjasMarket(kind: QuoteKind): Market? =
+    when (kind) {
+        QuoteKind.STOCK -> Market.US
+        QuoteKind.CRYPTO, QuoteKind.CURRENCY -> null
+    }
+
+/** The market's own spelling of a ticker, when it gave one that fits the column. */
+private fun spelling(
+    code: String?,
+    asked: String,
+): String = code?.trim()?.takeIf { it.isNotEmpty() && it.length <= MAX_TICKER_LENGTH } ?: asked
+
+/** KASE answers `""` for a security it gives no currency; that is "not known", not a currency. */
+private fun currencyCode(raw: String?): String? = raw?.trim()?.uppercase()?.takeIf { it.length == CURRENCY_CODE_LENGTH }
 
 /**
  * The last day on or before [onOrBefore] that falls on one of [days]: a quote
@@ -253,8 +333,13 @@ private fun lastOf(
 private val US_CLOSE_MORNINGS =
     setOf(DayOfWeek.TUESDAY, DayOfWeek.WEDNESDAY, DayOfWeek.THURSDAY, DayOfWeek.FRIDAY, DayOfWeek.SATURDAY)
 
-private val KASE_TRADING_DAYS =
+/** The markets priced by the exchanges' own sites, both open Monday to Friday. */
+private val LOCAL_MARKETS = listOf(Market.KASE, Market.AIX)
+
+private val LOCAL_TRADING_DAYS =
     setOf(DayOfWeek.MONDAY, DayOfWeek.TUESDAY, DayOfWeek.WEDNESDAY, DayOfWeek.THURSDAY, DayOfWeek.FRIDAY)
 
 private const val MAX_EXCHANGE_LENGTH = 32
-private const val KASE = "KASE"
+
+/** Matches the `ticker` and `symbol` columns. */
+private const val MAX_TICKER_LENGTH = 32

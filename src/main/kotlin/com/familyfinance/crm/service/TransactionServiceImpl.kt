@@ -4,6 +4,7 @@ import com.familyfinance.crm.domain.Account
 import com.familyfinance.crm.domain.BASE_CURRENCY
 import com.familyfinance.crm.domain.Category
 import com.familyfinance.crm.domain.CategoryKind
+import com.familyfinance.crm.domain.Market
 import com.familyfinance.crm.domain.TradeSide
 import com.familyfinance.crm.domain.Transaction
 import com.familyfinance.crm.domain.TransactionType
@@ -112,12 +113,12 @@ class TransactionServiceImpl(
                 }
 
                 TransactionType.ADJUSTMENT -> {
-                    rejectTradeFields(request.ticker, request.quantity, request.unitPrice)
+                    rejectTradeFields(request.ticker, request.quantity, request.unitPrice, market = request.market)
                     request.amount?.let(::requireNonZeroAmount)
                 }
 
                 TransactionType.INCOME, TransactionType.EXPENSE, TransactionType.TRANSFER -> {
-                    rejectTradeFields(request.ticker, request.quantity, request.unitPrice)
+                    rejectTradeFields(request.ticker, request.quantity, request.unitPrice, market = request.market)
                     request.amount?.let { requirePositive(it, "amount") }
                 }
             }
@@ -151,7 +152,9 @@ class TransactionServiceImpl(
             transaction.topic = newTopic?.let { topicService.getOwnedBy(it, owner) }
         }
         request.note?.let { transaction.note = it.orElse(null)?.let({ requireMaxLength(it, "note") }) }
-        if (request.ticker != null || request.quantity != null) requireNothingOversold(transaction.account)
+        if (request.ticker != null || request.market != null || request.quantity != null) {
+            requireNothingOversold(transaction.account)
+        }
         return transaction
     }
 
@@ -284,7 +287,7 @@ class TransactionServiceImpl(
         if (request.toAmount != null) {
             throw invalidField("toAmount", "is only valid for a cross-currency TRANSFER")
         }
-        rejectTradeFields(request.ticker, request.quantity, request.unitPrice, request.tradeSide)
+        rejectTradeFields(request.ticker, request.quantity, request.unitPrice, request.tradeSide, request.market)
         return Transaction(
             type = type,
             amount = amount,
@@ -319,7 +322,7 @@ class TransactionServiceImpl(
             // Attaching one would count the withdrawal and what it paid for.
             throw invalidField("topicId", "is not valid for a TRANSFER")
         }
-        rejectTradeFields(request.ticker, request.quantity, request.unitPrice, request.tradeSide)
+        rejectTradeFields(request.ticker, request.quantity, request.unitPrice, request.tradeSide, request.market)
         val toAccount = accountService.getOwnedBy(toAccountId, owner)
         val toAmount = resolveToAmount(request.toAmount, account, toAccount)
         val rate =
@@ -367,10 +370,16 @@ class TransactionServiceImpl(
         rejectOnTrade("categoryId", request.categoryId)
         rejectOnTrade("topicId", request.topicId)
         val side = request.tradeSide ?: throw invalidField("tradeSide", "is required for a TRADE")
-        val ticker = normalizeTicker(request.ticker ?: throw invalidField("ticker", "is required for a TRADE"), account)
+        val asset =
+            resolveAsset(
+                ticker = request.ticker ?: throw invalidField("ticker", "is required for a TRADE"),
+                market = request.market,
+                account = account,
+                lookUp = marketDataService::lookUp,
+            )
         val quantity = requireTradeFigure(request.quantity, "quantity")
         val unitPrice = requireTradeFigure(request.unitPrice, "unitPrice")
-        if (side == TradeSide.SELL) requireHeld(account, ticker, quantity)
+        if (side == TradeSide.SELL) requireHeld(account, asset, quantity)
         val amount = tradeAmount(quantity, unitPrice)
         return Transaction(
             type = TransactionType.TRADE,
@@ -385,7 +394,8 @@ class TransactionServiceImpl(
             category = null,
             note = request.note?.let({ requireMaxLength(it, "note") }),
             tradeSide = side,
-            ticker = ticker,
+            ticker = asset.ticker,
+            market = asset.market,
             quantity = quantity,
             unitPrice = unitPrice,
         )
@@ -394,17 +404,17 @@ class TransactionServiceImpl(
     /** Selling more than the account holds would leave a negative position. */
     private fun requireHeld(
         account: Account,
-        ticker: String,
+        asset: TradeAsset,
         quantity: BigDecimal,
     ) {
         val held =
             holdingsOf(transactionRepository.findTradesByAccount(account))
-                .firstOrNull { it.ticker == ticker }
+                .firstOrNull { it.ticker == asset.ticker && it.market == asset.market }
                 ?.quantity ?: BigDecimal.ZERO
         if (quantity > held) {
             throw invalidField(
                 "quantity",
-                "exceeds the ${held.stripTrailingZeros().toPlainString()} $ticker held in this account",
+                "exceeds the ${held.stripTrailingZeros().toPlainString()} ${asset.ticker} held in this account",
             )
         }
     }
@@ -435,7 +445,18 @@ class TransactionServiceImpl(
     ): BigDecimal? {
         rejectOnTrade("amount", request.amount, "is derived from quantity × unitPrice for a TRADE")
         rejectOnTrade("toAmount", request.toAmount)
-        request.ticker?.let { trade.ticker = normalizeTicker(it, trade.account) }
+        if (request.ticker != null || request.market != null) {
+            // Either one changed re-checks both, with the market asked again.
+            val asset =
+                resolveAsset(
+                    ticker = request.ticker ?: checkNotNull(trade.ticker) { "A TRADE always has a ticker" },
+                    market = request.market ?: trade.market,
+                    account = trade.account,
+                    lookUp = marketDataService::lookUp,
+                )
+            trade.ticker = asset.ticker
+            trade.market = asset.market
+        }
         if (request.quantity == null && request.unitPrice == null) return null
         val quantity = request.quantity?.let { requireTradeFigure(it, "quantity") } ?: trade.quantity
         val unitPrice = request.unitPrice?.let { requireTradeFigure(it, "unitPrice") } ?: trade.unitPrice
@@ -690,10 +711,16 @@ private fun rejectTradeFields(
     quantity: BigDecimal?,
     unitPrice: BigDecimal?,
     tradeSide: TradeSide? = null,
+    market: Market? = null,
 ) {
     val present =
-        listOf("tradeSide" to tradeSide, "ticker" to ticker, "quantity" to quantity, "unitPrice" to unitPrice)
-            .firstOrNull { it.second != null }
+        listOf(
+            "tradeSide" to tradeSide,
+            "ticker" to ticker,
+            "market" to market,
+            "quantity" to quantity,
+            "unitPrice" to unitPrice,
+        ).firstOrNull { it.second != null }
     if (present != null) throw invalidField(present.first, "is only valid for a TRADE")
 }
 

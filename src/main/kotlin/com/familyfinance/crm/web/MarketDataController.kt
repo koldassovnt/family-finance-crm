@@ -1,8 +1,11 @@
 package com.familyfinance.crm.web
 
+import com.familyfinance.crm.domain.Market
 import com.familyfinance.crm.dto.ExchangeRateResponse
 import com.familyfinance.crm.dto.MarketRefreshResponse
+import com.familyfinance.crm.dto.MarketResponse
 import com.familyfinance.crm.dto.toRateResponse
+import com.familyfinance.crm.dto.toResponse
 import com.familyfinance.crm.service.MarketDataService
 import io.swagger.v3.oas.annotations.Operation
 import io.swagger.v3.oas.annotations.responses.ApiResponse
@@ -14,7 +17,7 @@ import org.springframework.web.bind.annotation.RestController
 
 @RestController
 @RequestMapping("/api/v1/market-data")
-@Tag(name = "Market data", description = "Prices and exchange rates fetched from API Ninjas")
+@Tag(name = "Market data", description = "Markets, prices and exchange rates: API Ninjas, KASE and AIX")
 class MarketDataController(
     private val marketDataService: MarketDataService,
 ) {
@@ -28,6 +31,17 @@ class MarketDataController(
     )
     @ApiResponse(responseCode = "200", description = "The stored rates, by currency")
     fun rates(): List<ExchangeRateResponse> = marketDataService.rates().map { it.toRateResponse() }
+
+    @GetMapping("/markets")
+    @Operation(
+        summary = "Markets a stock can be bought on",
+        description =
+            "The choices for a stock TRADE's `market`, in display order. A market with a `currency` takes only " +
+                "accounts in it (US: USD). On KASE and AIX every listing has its own currency, so the trade is " +
+                "checked against the market when it is entered; a coin has no market.",
+    )
+    @ApiResponse(responseCode = "200", description = "Every market")
+    fun markets(): List<MarketResponse> = Market.entries.map { it.toResponse() }
 
     @PostMapping("/refresh")
     @Operation(

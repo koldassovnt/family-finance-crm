@@ -115,11 +115,11 @@ Restart the app after setting it. Without it every bot request is refused.
 Each person then sets their Telegram username on their profile and sends
 `/start` to the bot.
 
-**Stocks in a KZT broker account** are priced from `kase.kz` instead, with no
+**Stocks on KASE and AIX** (the trade's market) are priced from `kase.kz` and AIX's site instead, with no
 key and nothing to set up: at 18:30 Almaty time on weekdays, and on the same
-manual refresh. US stocks are not re-fetched on Sunday and Monday, nor KASE
+manual refresh. US stocks are not re-fetched on Sunday and Monday, nor KASE and AIX
 ones at the weekend, since their markets have not traded since the last fetch
-([market-data-schedule.md](market-data-schedule.md) has the full schedule). It needs outbound HTTPS to `kase.kz`. If that site is down or
+([market-data-schedule.md](market-data-schedule.md) has the full schedule). It needs outbound HTTPS to `kase.kz` and `market-backend.aixkz.com`. If either site is down or
 changes, those holdings keep their last price and nothing else is affected;
 the app log has a `No STOCK quote for ...` warning per ticker.
 

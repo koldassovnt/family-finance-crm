@@ -1,8 +1,8 @@
 # When prices and rates are fetched
 
-Prices come from two outside sources: API Ninjas (US stocks, coins and
-exchange rates, at most 30 calls a day per API) and kase.kz (stocks held in a
-KZT account). Neither is asked for a price that cannot have changed, so a
+Prices come from three outside sources: API Ninjas (US stocks, coins and
+exchange rates, at most 30 calls a day per API), kase.kz (stocks on KASE) and
+AIX (stocks on AIX). None is asked for a price that cannot have changed, so a
 market that is shut costs no calls. Times are Almaty time.
 
 ## By day
@@ -10,7 +10,7 @@ market that is shut costs no calls. Times are Almaty time.
 | | Tue–Fri | Saturday | Sunday | Monday |
 |---|---|---|---|---|
 | US stocks (API Ninjas) | fetched | fetched (Friday's close) | skipped | skipped |
-| KASE stocks | fetched | skipped | skipped | fetched |
+| KASE and AIX stocks | fetched | skipped | skipped | fetched |
 | Coins (e.g. GRAM/USD) | fetched | fetched | fetched | fetched |
 | Exchange rates (USD, EUR → KZT) | fetched | fetched | fetched | fetched |
 
@@ -26,8 +26,8 @@ they cost two calls a day and are kept daily by choice.
 
 | Run | When | Asks |
 |---|---|---|
-| Morning refresh | 08:00 every day | API Ninjas, and KASE for any ticker without a price from today |
-| KASE close | 18:30 every day | KASE only, replacing the morning price with the close |
+| Morning refresh | 08:00 every day | API Ninjas, and KASE and AIX for any ticker without a price from today |
+| KASE and AIX close | 18:30 every day | KASE and AIX only, replacing the morning price with the close |
 | After start | ~20 seconds after the app starts | same as the morning refresh |
 | Manual | `POST /api/v1/market-data/refresh` | same as the morning refresh |
 
@@ -42,10 +42,10 @@ day a run still starts; it just reports those stocks as `upToDate`.
   on any day.
 - **A missed fetch is made up.** If Saturday's run failed or the app was
   down, a US stock last priced on Friday is fetched on Sunday or Monday, so
-  Friday's close is not lost until Tuesday. The same goes for a KASE stock
+  Friday's close is not lost until Tuesday. The same goes for a KASE or AIX stock
   with no price from Friday on.
 - **Within a day**, a symbol already fetched is not asked for again, except by
-  the 18:30 KASE run on weekdays.
+  the 18:30 KASE and AIX run on weekdays.
 
 ## Not covered
 
@@ -53,5 +53,5 @@ Exchange holidays are not known. On one, a run makes the usual call and gets
 the previous close back.
 
 The full rules, including the daily cap and what happens when a source fails,
-are in "Market data — current value" and "KASE" in
+are in "Market data — current value", "KASE" and "AIX" in
 [`.claude/requirements/phase-5-investments.md`](../.claude/requirements/phase-5-investments.md).

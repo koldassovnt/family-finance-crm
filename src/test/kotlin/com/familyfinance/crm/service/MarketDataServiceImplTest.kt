@@ -2,6 +2,8 @@ package com.familyfinance.crm.service
 
 import com.familyfinance.crm.ALMATY
 import com.familyfinance.crm.account
+import com.familyfinance.crm.client.AixClient
+import com.familyfinance.crm.client.AixRecord
 import com.familyfinance.crm.client.ApiNinjasClient
 import com.familyfinance.crm.client.CryptoPriceQuote
 import com.familyfinance.crm.client.ExchangeRateQuote
@@ -10,6 +12,7 @@ import com.familyfinance.crm.client.KaseSecurity
 import com.familyfinance.crm.client.StockPriceQuote
 import com.familyfinance.crm.config.AppProperties
 import com.familyfinance.crm.domain.AccountType
+import com.familyfinance.crm.domain.Market
 import com.familyfinance.crm.domain.MarketDataUsage
 import com.familyfinance.crm.domain.MarketQuote
 import com.familyfinance.crm.domain.QuoteKind
@@ -41,6 +44,7 @@ import kotlin.test.assertFalse
 class MarketDataServiceImplTest {
     private val client = mockk<ApiNinjasClient>()
     private val kaseClient = mockk<KaseClient>()
+    private val aixClient = mockk<AixClient>()
     private val quoteRepository = mockk<MarketQuoteRepository>()
     private val usageRepository = mockk<MarketDataUsageRepository>()
     private val transactionRepository = mockk<TransactionRepository>()
@@ -55,6 +59,7 @@ class MarketDataServiceImplTest {
         every { transactionRepository.findAllTrades() } returns emptyList()
         every { accountRepository.findActiveCurrencies() } returns listOf("KZT")
         every { kaseClient.security(any()) } returns KaseSecurity(closePrice = BigDecimal("100"), currencyType = "KZT")
+        every { aixClient.records(any()) } returns emptyList()
     }
 
     @Test
@@ -168,7 +173,7 @@ class MarketDataServiceImplTest {
         val saved = slot<MarketQuote>()
         every { quoteRepository.save(capture(saved)) } answers { firstArg() }
 
-        service().refreshLocalExchange()
+        service().refreshLocalMarkets()
 
         assertEquals(
             listOf(QuoteKind.STOCK, "HSBK", BigDecimal("374.0"), "KZT", "KASE"),
@@ -183,7 +188,7 @@ class MarketDataServiceImplTest {
         val saved = slot<MarketQuote>()
         every { quoteRepository.save(capture(saved)) } answers { firstArg() }
 
-        service().refreshLocalExchange()
+        service().refreshLocalMarkets()
 
         assertEquals(BigDecimal("375.5"), saved.captured.price)
     }
@@ -201,7 +206,7 @@ class MarketDataServiceImplTest {
     fun `a coin in a KZT account is not sent to KASE`() {
         every { transactionRepository.findAllTrades() } returns listOf(opening(AccountType.CRYPTO, "BTC/KZT", currency = "KZT"))
 
-        service().refreshLocalExchange()
+        service().refreshLocalMarkets()
 
         verify(exactly = 0) { kaseClient.security(any()) }
     }
@@ -211,7 +216,7 @@ class MarketDataServiceImplTest {
         every { transactionRepository.findAllTrades() } returns listOf(opening(AccountType.BROKER, "HSBK", currency = "KZT"))
         every { kaseClient.security(any()) } throws mockk<FeignException>(relaxed = true)
 
-        val report = service().refreshLocalExchange()
+        val report = service().refreshLocalMarkets()
 
         assertEquals(1, report.failed)
     }
@@ -223,7 +228,7 @@ class MarketDataServiceImplTest {
             listOf(kaseQuote("HSBK", fetchedAt = "2026-09-09T13:30:00Z"))
         every { kaseClient.security(any()) } throws mockk<FeignException>(relaxed = true)
 
-        service().refreshLocalExchange()
+        service().refreshLocalMarkets()
 
         verify(exactly = 0) { quoteRepository.save(any<MarketQuote>()) }
     }
@@ -237,7 +242,7 @@ class MarketDataServiceImplTest {
             )
         every { kaseClient.security("GONE") } throws mockk<FeignException>(relaxed = true)
 
-        val report = service().refreshLocalExchange()
+        val report = service().refreshLocalMarkets()
 
         assertEquals(1 to 1, report.failed to report.updated)
     }
@@ -247,7 +252,7 @@ class MarketDataServiceImplTest {
         every { transactionRepository.findAllTrades() } returns listOf(opening(AccountType.BROKER, "HSBK", currency = "KZT"))
         every { kaseClient.security("HSBK") } returns KaseSecurity()
 
-        val report = service().refreshLocalExchange()
+        val report = service().refreshLocalMarkets()
 
         assertEquals(1, report.failed)
     }
@@ -270,7 +275,7 @@ class MarketDataServiceImplTest {
         every { quoteRepository.findAllByKindOrderBySymbol(QuoteKind.STOCK) } returns
             listOf(kaseQuote("HSBK", fetchedAt = "2026-09-10T04:00:00Z"))
 
-        val report = service().refreshLocalExchange()
+        val report = service().refreshLocalMarkets()
 
         assertEquals(1, report.updated)
     }
@@ -279,7 +284,7 @@ class MarketDataServiceImplTest {
     fun `the after-close run asks only KASE`() {
         every { accountRepository.findActiveCurrencies() } returns listOf("USD")
 
-        service().refreshLocalExchange()
+        service().refreshLocalMarkets()
 
         verify(exactly = 0) { client.exchangeRate(any()) }
     }
@@ -290,7 +295,7 @@ class MarketDataServiceImplTest {
         every { quoteRepository.findAllByKindOrderBySymbol(QuoteKind.STOCK) } returns
             listOf(kaseQuote("HSBK", fetchedAt = "2026-10-16T13:30:00Z"))
 
-        val report = service(on = SATURDAY).refreshLocalExchange()
+        val report = service(on = SATURDAY).refreshLocalMarkets()
 
         assertEquals(1, report.upToDate)
         verify(exactly = 0) { kaseClient.security(any()) }
@@ -411,10 +416,152 @@ class MarketDataServiceImplTest {
         assertEquals("USD" to "AMEX", saved.captured.currency to saved.captured.exchange)
     }
 
+    // Markets: a stock trade says where it trades, and that, not the account's currency, says who prices it.
+
+    @Test
+    fun `a stock on AIX is priced by AIX at its closing price, from its own row of the search`() {
+        every { transactionRepository.findAllTrades() } returns listOf(opening(AccountType.BROKER, "CORE", market = Market.AIX))
+        every { aixClient.records("CORE") } returns
+            listOf(
+                AixRecord(secCode = "CORE.K", currency = "KZT", icp = null, lastTrade = BigDecimal("4636.6")),
+                AixRecord(secCode = "CORE", currency = "USD", icp = BigDecimal("9.7"), lastTrade = BigDecimal("9.75")),
+            )
+        val saved = slot<MarketQuote>()
+        every { quoteRepository.save(capture(saved)) } answers { firstArg() }
+
+        service().refreshLocalMarkets()
+
+        assertEquals(
+            listOf(Market.AIX, "CORE", BigDecimal("9.7"), "USD", "AIX"),
+            saved.captured.let { listOf(it.market, it.symbol, it.price, it.currency, it.exchange) },
+        )
+    }
+
+    @Test
+    fun `the last deal is used when AIX gives no closing price`() {
+        every { transactionRepository.findAllTrades() } returns listOf(opening(AccountType.BROKER, "CORE.K", "KZT", Market.AIX))
+        every { aixClient.records("CORE.K") } returns
+            listOf(AixRecord(secCode = "CORE.K", currency = "KZT", lastTrade = BigDecimal("4636.6")))
+        val saved = slot<MarketQuote>()
+        every { quoteRepository.save(capture(saved)) } answers { firstArg() }
+
+        service().refreshLocalMarkets()
+
+        assertEquals(BigDecimal("4636.6"), saved.captured.price)
+    }
+
+    @Test
+    fun `a ticker AIX's search does not return exactly is a failure`() {
+        every { transactionRepository.findAllTrades() } returns listOf(opening(AccountType.BROKER, "CORE", market = Market.AIX))
+        every { aixClient.records("CORE") } returns listOf(AixRecord(secCode = "CORE.K", currency = "KZT", icp = BigDecimal("4600")))
+
+        val report = service().refreshLocalMarkets()
+
+        assertEquals(1, report.failed)
+    }
+
+    @Test
+    fun `a KASE share held in a USD account is priced by KASE, not API Ninjas`() {
+        every { transactionRepository.findAllTrades() } returns listOf(opening(AccountType.BROKER, "CORE_KZ", market = Market.KASE))
+
+        service().refresh()
+
+        verify(exactly = 1) { kaseClient.security("CORE_KZ") }
+        verify(exactly = 0) { client.stockPrice(any()) }
+    }
+
+    @Test
+    fun `a US stock held in a KZT account is asked of API Ninjas, never of KASE`() {
+        every { transactionRepository.findAllTrades() } returns listOf(opening(AccountType.BROKER, "VWO.US", currency = "KZT"))
+        every { client.stockPrice("VWO") } returns StockPriceQuote(price = BigDecimal("50"), currency = "USD")
+
+        service().refresh()
+
+        verify(exactly = 1) { client.stockPrice("VWO") }
+        verify(exactly = 0) { kaseClient.security(any()) }
+    }
+
+    @Test
+    fun `one ticker's KASE and AIX prices are kept apart`() {
+        every { transactionRepository.findAllTrades() } returns listOf(opening(AccountType.BROKER, "HSBK", "KZT", Market.AIX))
+        val onKase = kaseQuote("HSBK", fetchedAt = "2026-09-10T04:00:00Z")
+        every { quoteRepository.findAllByKindOrderBySymbol(QuoteKind.STOCK) } returns listOf(onKase)
+        every { aixClient.records("HSBK") } returns listOf(AixRecord(secCode = "HSBK", currency = "KZT", icp = BigDecimal("378.8")))
+        val saved = slot<MarketQuote>()
+        every { quoteRepository.save(capture(saved)) } answers { firstArg() }
+
+        service().refresh()
+
+        assertEquals(false to Market.AIX, (saved.captured === onKase) to saved.captured.market)
+    }
+
+    @Test
+    fun `a KASE quote stored before markets existed is updated in place and gets its market`() {
+        every { transactionRepository.findAllTrades() } returns listOf(opening(AccountType.BROKER, "HSBK", currency = "KZT"))
+        val stored = kaseQuote("HSBK", fetchedAt = "2026-09-09T13:30:00Z")
+        every { quoteRepository.findAllByKindOrderBySymbol(QuoteKind.STOCK) } returns listOf(stored)
+        val saved = slot<MarketQuote>()
+        every { quoteRepository.save(capture(saved)) } answers { firstArg() }
+
+        service().refreshLocalMarkets()
+
+        assertEquals(true to Market.KASE, (saved.captured === stored) to saved.captured.market)
+    }
+
+    @Test
+    fun `KASE's own spelling and currency are what a lookup reports`() {
+        every { kaseClient.security("hsbkb2") } returns KaseSecurity(code = "HSBKb2", currencyType = "USD")
+
+        assertEquals(Listing.Found(code = "HSBKb2", currency = "USD"), service().lookUp(Market.KASE, "hsbkb2"))
+    }
+
+    @Test
+    fun `a ticker KASE answers with a 404 is not listed`() {
+        every { kaseClient.security("NOPE") } throws mockk<FeignException.NotFound>(relaxed = true)
+
+        assertEquals(Listing.NotListed, service().lookUp(Market.KASE, "NOPE"))
+    }
+
+    @Test
+    fun `a KASE that cannot be reached leaves a lookup unknown rather than failing it`() {
+        every { kaseClient.security(any()) } throws mockk<FeignException>(relaxed = true)
+
+        assertEquals(Listing.Unknown, service().lookUp(Market.KASE, "HSBK"))
+    }
+
+    @Test
+    fun `a blank KASE currency is reported as not known`() {
+        every { kaseClient.security("HSBKb25") } returns KaseSecurity(code = "HSBKb25", currencyType = "")
+
+        assertEquals(Listing.Found(code = "HSBKb25", currency = null), service().lookUp(Market.KASE, "HSBKb25"))
+    }
+
+    @Test
+    fun `an AIX lookup picks the exact code out of the search, case aside`() {
+        every { aixClient.records("core") } returns
+            listOf(AixRecord(secCode = "CORE", currency = "USD"), AixRecord(secCode = "CORE.K", currency = "KZT"))
+
+        assertEquals(Listing.Found(code = "CORE", currency = "USD"), service().lookUp(Market.AIX, "core"))
+    }
+
+    @Test
+    fun `a ticker missing from AIX's search is not listed`() {
+        every { aixClient.records("ZZZQ") } returns emptyList()
+
+        assertEquals(Listing.NotListed, service().lookUp(Market.AIX, "ZZZQ"))
+    }
+
+    @Test
+    fun `the US market is never asked on entry, since every call spends quota`() {
+        assertEquals(Listing.Unknown, service().lookUp(Market.US, "VOO.US"))
+        verify(exactly = 0) { client.stockPrice(any()) }
+    }
+
     private fun opening(
         accountType: AccountType,
         ticker: String,
         currency: String = "USD",
+        market: Market? = null,
     ) = Transaction(
         type = TransactionType.TRADE,
         amount = BigDecimal("100.0000"),
@@ -429,6 +576,7 @@ class MarketDataServiceImplTest {
         note = null,
         tradeSide = TradeSide.OPENING,
         ticker = ticker,
+        market = market,
         quantity = BigDecimal("1"),
         unitPrice = BigDecimal("100"),
     )
@@ -451,6 +599,7 @@ class MarketDataServiceImplTest {
     ) = MarketDataServiceImpl(
         client = client,
         kaseClient = kaseClient,
+        aixClient = aixClient,
         quoteRepository = quoteRepository,
         usageRepository = usageRepository,
         transactionRepository = transactionRepository,

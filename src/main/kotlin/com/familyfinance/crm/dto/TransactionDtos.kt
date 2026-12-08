@@ -1,5 +1,6 @@
 package com.familyfinance.crm.dto
 
+import com.familyfinance.crm.domain.Market
 import com.familyfinance.crm.domain.TradeSide
 import com.familyfinance.crm.domain.TransactionType
 import jakarta.validation.constraints.NotNull
@@ -39,9 +40,19 @@ data class CreateTransactionRequest(
     val note: String? = null,
     /** `TRADE` only, and required there: `BUY`, `SELL`, or `OPENING` for an asset already held. */
     val tradeSide: TradeSide? = null,
-    /** `TRADE` only, and required there. Stored uppercase. */
+    /**
+     * `TRADE` only, and required there. A coin is `COIN/CUR`; a stock is
+     * written as its [market] lists it: `VEA.US` on `US`, the exchange's own
+     * code on KASE and AIX (`HSBK`, `CORE_KZ`, `CORE.K`).
+     */
     @field:Size(max = 32, message = "must be at most 32 characters")
     val ticker: String? = null,
+    /**
+     * `TRADE` only, for a stock; absent for a coin. The stock must be quoted
+     * in the account's currency there. Left out, a stock is read the old way:
+     * `SYMBOL.EXCHANGE` is `US`, a plain ticker in a KZT account is `KASE`.
+     */
+    val market: Market? = null,
     /** `TRADE` only, and required there. May be fractional, to ten decimals. */
     val quantity: BigDecimal? = null,
     /** `TRADE` only, and required there: the price of one unit in the account's currency. */
@@ -50,7 +61,7 @@ data class CreateTransactionRequest(
 
 /**
  * Only amount/toAmount/date/category/note are editable, plus a trade's ticker,
- * quantity and price. Changing type, trade side, account, or destination
+ * market, quantity and price. Changing type, trade side, account, or destination
  * account means delete and recreate.
  */
 data class UpdateTransactionRequest(
@@ -70,9 +81,11 @@ data class UpdateTransactionRequest(
     /** An explicit `null` detaches the transaction from its topic. */
     val topicId: Optional<UUID>? = null,
     val note: Optional<String>? = null,
-    /** `TRADE` only. */
+    /** `TRADE` only. Re-checked against the trade's market, which is asked again. */
     @field:Size(max = 32, message = "must be at most 32 characters")
     val ticker: String? = null,
+    /** A stock `TRADE` only. Re-checks the ticker against the new market. */
+    val market: Market? = null,
     /** `TRADE` only; re-derives the amount and re-applies the balance difference. */
     val quantity: BigDecimal? = null,
     /** `TRADE` only; re-derives the amount and re-applies the balance difference. */
@@ -95,9 +108,10 @@ data class TransactionResponse(
     /** Embedded like the category, so a list needs no second lookup. */
     val topic: TopicRef?,
     val note: String?,
-    /** The four below are set on a `TRADE` and null on everything else. */
+    /** The five below are set on a `TRADE` and null on everything else — except [market], null on a coin too. */
     val tradeSide: TradeSide?,
     val ticker: String?,
+    val market: Market?,
     val quantity: BigDecimal?,
     val unitPrice: BigDecimal?,
 )

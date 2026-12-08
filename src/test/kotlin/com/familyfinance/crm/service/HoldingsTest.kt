@@ -3,6 +3,7 @@ package com.familyfinance.crm.service
 import com.familyfinance.crm.account
 import com.familyfinance.crm.domain.Account
 import com.familyfinance.crm.domain.AccountType
+import com.familyfinance.crm.domain.Market
 import com.familyfinance.crm.domain.TradeSide
 import com.familyfinance.crm.domain.Transaction
 import com.familyfinance.crm.domain.TransactionType
@@ -98,12 +99,35 @@ class HoldingsTest {
         assertEquals(setOf(broker, second), holdings.map { it.account }.toSet())
     }
 
+    @Test
+    fun `the same ticker on two markets in one account is two holdings`() {
+        val holdings =
+            holdingsOf(
+                listOf(
+                    trade(TradeSide.BUY, quantity = "1", unitPrice = "100", rate = "500", market = Market.KASE),
+                    trade(TradeSide.BUY, quantity = "2", unitPrice = "100", rate = "500", market = Market.AIX),
+                ),
+            )
+
+        assertEquals(setOf(Market.KASE, Market.AIX), holdings.map { it.market }.toSet())
+    }
+
+    @Test
+    fun `a trade stored without a market is read the way its ticker was written`() {
+        val kztBroker = account(owner, currency = "KZT", type = AccountType.BROKER)
+
+        val holding = holdingsOf(listOf(trade(TradeSide.BUY, quantity = "1", unitPrice = "100", rate = "1", account = kztBroker))).single()
+
+        assertEquals(Market.KASE, holding.market)
+    }
+
     private fun trade(
         side: TradeSide,
         quantity: String,
         unitPrice: String,
         rate: String,
         account: Account = broker,
+        market: Market? = null,
     ): Transaction {
         val amount = BigDecimal(quantity).multiply(BigDecimal(unitPrice)).setScale(MONEY_SCALE, RoundingMode.HALF_UP)
         return Transaction(
@@ -120,6 +144,7 @@ class HoldingsTest {
             note = null,
             tradeSide = side,
             ticker = "VOO",
+            market = market,
             quantity = BigDecimal(quantity),
             unitPrice = BigDecimal(unitPrice),
         ).withId()

@@ -130,7 +130,7 @@ The gain of a total must be read from `gain`, never computed as
 `value − cost`, because the two cover different sets of holdings.
 
 **Tickers have a fixed format per account kind** (2026-10-09, the owner's
-rule): `TON/USD` in a crypto account, `VEA.US` in a foreign-currency broker
+rule; per market since 2026-12-08, see below): `TON/USD` in a crypto account, `VEA.US` in a foreign-currency broker
 account, plain `HSBK` in a KZT one. The price lookup depends on it — the
 suffix and the pair are how a free-text ticker is turned into the API's
 symbol — so loosening the validation breaks pricing silently.
@@ -139,6 +139,20 @@ symbol — so loosening the validation breaks pricing silently.
 tickers and KZT-quoted coins all returned 400 with a real key; asking daily
 would spend the cap on a known answer. If a provider that covers KASE is ever
 added, this filter in `MarketDataServiceImpl` is the thing to revisit.
+
+**A stock trade names its market; the account's currency no longer decides
+it** (2026-12-08, `V15`). Solidcore trades on KASE as `CORE_KZ` and on AIX as
+`CORE` — both in USD — so "a KZT account means KASE" could not record it at
+all. The owner chose a market picked on the trade (`US`, `KASE`, `AIX`) over
+a smarter ticker spelling, kept the `.US` suffix, and set the rule that a
+stock is bought only from an account in the currency its market quotes it in.
+KASE and AIX are asked on entry for that currency (free calls), and **a market
+that cannot be asked never blocks a trade**. Prices are kept per market,
+since `HSBK` is on both. Trades without a market are still read by the old
+rules, so the bot and frontend work unchanged until they send one, and the
+data backfill is a hand-run script (`db/backfill-trade-markets.sql`), not a
+migration — the owner's choice. Currency conversion for valuation was
+considered and dropped once the currency rule made it unnecessary.
 
 **Stocks are not re-fetched while their market is shut** (2026-10-20, the
 owner's choice of "follow each market" over "weekdays only"). The rule is in

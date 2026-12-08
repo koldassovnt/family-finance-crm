@@ -5,11 +5,13 @@ import com.familyfinance.crm.domain.Bank
 import com.familyfinance.crm.domain.BaseEntity
 import com.familyfinance.crm.domain.Bill
 import com.familyfinance.crm.domain.Category
+import com.familyfinance.crm.domain.Market
 import com.familyfinance.crm.domain.MarketQuote
 import com.familyfinance.crm.domain.PlannedPurchase
 import com.familyfinance.crm.domain.Share
 import com.familyfinance.crm.domain.Topic
 import com.familyfinance.crm.domain.Transaction
+import com.familyfinance.crm.domain.TransactionType
 import com.familyfinance.crm.domain.User
 import com.familyfinance.crm.repository.CategoryTotal
 import com.familyfinance.crm.service.BillWithStatus
@@ -19,6 +21,7 @@ import com.familyfinance.crm.service.Readable
 import com.familyfinance.crm.service.TopicDetail
 import com.familyfinance.crm.service.TopicWithTotals
 import com.familyfinance.crm.service.ValuedHolding
+import com.familyfinance.crm.service.marketOf
 import java.math.BigDecimal
 import java.time.YearMonth
 import java.util.UUID
@@ -138,13 +141,18 @@ fun Transaction.toResponse() =
         note = note,
         tradeSide = tradeSide,
         ticker = ticker,
+        // Read, not stored, for a trade recorded before markets were picked.
+        market = if (type == TransactionType.TRADE) marketOf(this) else null,
         quantity = quantity,
         unitPrice = unitPrice,
     )
 
+fun Market.toResponse() = MarketResponse(code = this, name = displayName, currency = currency)
+
 fun ValuedHolding.toResponse() =
     HoldingResponse(
         ticker = holding.ticker,
+        market = holding.market,
         accountId = holding.account.requiredId(),
         accountName = holding.account.name,
         accountType = holding.account.type,

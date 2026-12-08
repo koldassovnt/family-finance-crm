@@ -68,9 +68,21 @@ class Transaction(
     @Enumerated(EnumType.STRING)
     @Column(length = 16)
     var tradeSide: TradeSide? = null,
-    /** Free text, stored uppercase. What kind of asset it is belongs in [note]. */
+    /**
+     * As its market writes it: uppercase for a `US` stock or a coin, the
+     * market's own spelling on KASE and AIX, where case can matter (`HSBKb2`).
+     * What kind of asset it is belongs in [note].
+     */
     @Column(length = 32)
     var ticker: String? = null,
+    /**
+     * Where a stock trade's [ticker] trades; null on a coin and on anything
+     * but a `TRADE`. Also null on a stock trade recorded before markets were
+     * picked: read it through `tradeMarket()`, never directly.
+     */
+    @Enumerated(EnumType.STRING)
+    @Column(length = 16)
+    var market: Market? = null,
     /** Fractional: a crypto holding is rarely a whole number. */
     @Column(precision = 28, scale = 10)
     var quantity: BigDecimal? = null,

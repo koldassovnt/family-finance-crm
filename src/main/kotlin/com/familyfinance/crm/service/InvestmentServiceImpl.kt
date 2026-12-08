@@ -16,6 +16,7 @@ class InvestmentServiceImpl(
     private val transactionRepository: TransactionRepository,
     private val quoteRepository: MarketQuoteRepository,
     private val accountService: AccountService,
+    private val marketDataService: MarketDataService,
 ) : InvestmentService {
     @Transactional(readOnly = true)
     override fun portfolio(owner: User): List<ValuedHolding> = valued(transactionRepository.findTradesByOwner(owner))
@@ -38,16 +39,25 @@ class InvestmentServiceImpl(
     ): List<ValuedHolding> {
         // A write path: the owner only, never a viewer.
         val account = accountService.getOwnedBy(accountId, owner)
-        val from = request.from.trim().uppercase()
-        val to = normalizeTicker(request.to, account)
+        val from = request.from.trim()
         val trades = transactionRepository.findTradesByAccount(account)
-        val renamed = trades.filter { it.ticker == from }
+        // Case aside: KASE answers `hsbkb2` as `HSBKb2`, and older rows were stored uppercase.
+        val renamed = trades.filter { it.ticker.equals(from, ignoreCase = true) }
         if (renamed.isEmpty()) throw invalidField("from", "is not a ticker traded in this account")
-        if (from != to && trades.any { it.ticker == to }) {
-            // Merging two histories cannot be undone by renaming back.
-            throw ConflictException("$to is already traded in this account; a rename cannot merge two tickers")
+        val markets = renamed.map(::marketOf).distinct()
+        if (markets.size > 1) {
+            throw ConflictException("$from is held on ${markets.joinToString(" and ")} in this account; a rename cannot tell which")
         }
-        renamed.forEach { it.ticker = to }
+        // A rename keeps the holding on its market, which is asked about the new name.
+        val to = resolveAsset(request.to, markets.first(), account, marketDataService::lookUp)
+        if (trades.any { it !in renamed && it.ticker == to.ticker && marketOf(it) == to.market }) {
+            // Merging two histories cannot be undone by renaming back.
+            throw ConflictException("${to.ticker} is already traded in this account; a rename cannot merge two tickers")
+        }
+        renamed.forEach {
+            it.ticker = to.ticker
+            it.market = to.market
+        }
         return valued(trades)
     }
 

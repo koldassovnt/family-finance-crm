@@ -40,19 +40,19 @@ data class ValuedHolding(
 class QuoteBook(
     quotes: List<MarketQuote>,
 ) {
-    private val bySymbol = quotes.associateBy { it.kind to it.symbol }
+    private val bySymbol = quotes.associateBy { Triple(it.kind, marketOf(it), it.symbol) }
 
     fun value(holding: Holding): ValuedHolding =
         ValuedHolding(
             holding = holding,
             // A price in another currency cannot be multiplied into this
             // holding's cost currency, so it is treated as no price at all.
-            quote = bySymbol[holding.quoteKind to holding.ticker]?.takeIf { it.currency == holding.currency },
+            quote = bySymbol[Triple(holding.quoteKind, holding.market, holding.ticker)]?.takeIf { it.currency == holding.currency },
             rateKzt =
                 if (isBaseCurrency(holding.currency)) {
                     BigDecimal.ONE
                 } else {
-                    bySymbol[QuoteKind.CURRENCY to holding.currency]?.price
+                    bySymbol[Triple(QuoteKind.CURRENCY, null, holding.currency)]?.price
                 },
         )
 }

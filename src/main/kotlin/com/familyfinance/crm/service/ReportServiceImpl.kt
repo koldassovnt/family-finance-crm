@@ -113,6 +113,7 @@ private val COLUMNS =
         Column("To currency", widthInChars = 12) { transaction -> transaction.toAmount?.let { transaction.toAccount?.currency } },
         Column("Trade side", widthInChars = 12) { it.tradeSide?.name },
         Column("Ticker", widthInChars = 12) { it.ticker },
+        Column("Market", widthInChars = 8) { transaction -> transaction.ticker?.let { marketOf(transaction)?.name } },
         Column("Quantity", widthInChars = 16, format = CellFormat.PRECISE) { it.quantity },
         Column("Unit price", widthInChars = 16, format = CellFormat.PRECISE) { it.unitPrice },
         Column("Note", widthInChars = 40) { it.note },
