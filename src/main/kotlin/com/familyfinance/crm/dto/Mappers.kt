@@ -145,6 +145,9 @@ fun Transaction.toResponse() =
         market = if (type == TransactionType.TRADE) marketOf(this) else null,
         quantity = quantity,
         unitPrice = unitPrice,
+        commission = commission,
+        tax = tax,
+        parentId = parent?.id,
     )
 
 fun Market.toResponse() = MarketResponse(code = this, name = displayName, currency = currency)

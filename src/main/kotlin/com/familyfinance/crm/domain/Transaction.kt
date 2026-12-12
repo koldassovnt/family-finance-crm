@@ -89,4 +89,26 @@ class Transaction(
     /** Per unit, in the account's currency. */
     @Column(precision = 28, scale = 10)
     var unitPrice: BigDecimal? = null,
+    /**
+     * A `BUY` or `SELL` only, as entered, in the account's currency: per share
+     * on a stock, the trade's total on a coin. Null when there is none. Booked
+     * as its own `EXPENSE` — see [parent] — so [amount] stays
+     * `quantity × unitPrice` and a holding's cost leaves it out.
+     */
+    @Column(precision = 28, scale = 10)
+    var commission: BigDecimal? = null,
+    /**
+     * Tax withheld from a dividend: an `INCOME` on a `BROKER` account only,
+     * whose [amount] is then the gross. Booked as its own `EXPENSE`.
+     */
+    @Column(precision = 19, scale = 4)
+    var tax: BigDecimal? = null,
+    /**
+     * Set on the `EXPENSE` that books a trade's [commission] or a dividend's
+     * [tax]: the transaction it belongs to, which owns its amount, rate and
+     * date. Null on everything else.
+     */
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "parent_id")
+    var parent: Transaction? = null,
 ) : BaseEntity()

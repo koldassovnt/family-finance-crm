@@ -1,6 +1,7 @@
 package com.familyfinance.crm.service
 
 import com.familyfinance.crm.domain.Account
+import com.familyfinance.crm.domain.AccountType
 import com.familyfinance.crm.domain.BASE_CURRENCY
 import com.familyfinance.crm.domain.Category
 import com.familyfinance.crm.domain.CategoryKind
@@ -26,6 +27,7 @@ import java.math.RoundingMode
 import java.time.Clock
 import java.time.LocalDate
 import java.time.YearMonth
+import java.util.Optional
 import java.util.UUID
 
 @Service
@@ -95,6 +97,15 @@ class TransactionServiceImpl(
 
         val saved = transactionRepository.save(transaction)
         saved.applyToBalances(APPLY)
+        saved.feeAmount()?.let { feeAmount ->
+            // Only the one that matches the type got past the build above.
+            val categoryId = request.commissionCategoryId ?: request.taxCategoryId
+            bookFee(
+                parent = saved,
+                amount = feeAmount,
+                category = categoryId?.let { resolveCategory(it, TransactionType.EXPENSE, owner) },
+            )
+        }
         return saved
     }
 
@@ -105,6 +116,8 @@ class TransactionServiceImpl(
         request: UpdateTransactionRequest,
     ): Transaction {
         val transaction = getOwned(id, owner)
+        if (transaction.parent != null) rejectOnFee(request)
+        val hadFee = transaction.commission != null || transaction.tax != null
 
         val newAmount =
             when (transaction.type) {
@@ -114,11 +127,13 @@ class TransactionServiceImpl(
 
                 TransactionType.ADJUSTMENT -> {
                     rejectTradeFields(request.ticker, request.quantity, request.unitPrice, market = request.market)
+                    rejectCommission(request.commission, request.commissionCategoryId)
                     request.amount?.let(::requireNonZeroAmount)
                 }
 
                 TransactionType.INCOME, TransactionType.EXPENSE, TransactionType.TRANSFER -> {
                     rejectTradeFields(request.ticker, request.quantity, request.unitPrice, market = request.market)
+                    rejectCommission(request.commission, request.commissionCategoryId)
                     request.amount?.let { requirePositive(it, "amount") }
                 }
             }
@@ -138,6 +153,16 @@ class TransactionServiceImpl(
         if (newAmount != null || request.exchangeRate != null) {
             transaction.amountKzt = toKzt(transaction.amount, transaction.exchangeRate)
         }
+        // A lower gross must still cover the tax already withheld from it.
+        if (request.tax != null || (transaction.tax != null && newAmount != null)) {
+            transaction.tax =
+                resolveTax(
+                    tax = request.tax ?: transaction.tax,
+                    type = transaction.type,
+                    account = transaction.account,
+                    amount = transaction.amount,
+                )
+        }
 
         request.occurredOn?.let { transaction.occurredOn = resolveOccurredOn(it) }
         request.categoryId?.let { categoryId ->
@@ -155,6 +180,11 @@ class TransactionServiceImpl(
         if (request.ticker != null || request.market != null || request.quantity != null) {
             requireNothingOversold(transaction.account)
         }
+        // Last, so the expense follows the parent's final amount, rate and date.
+        val feeCategoryId = request.commissionCategoryId ?: request.taxCategoryId
+        if (hadFee || transaction.commission != null || transaction.tax != null || feeCategoryId != null) {
+            syncFee(parent = transaction, owner = owner, categoryId = feeCategoryId)
+        }
         return transaction
     }
 
@@ -164,9 +194,17 @@ class TransactionServiceImpl(
         owner: User,
     ) {
         val transaction = getOwned(id, owner)
+        if (transaction.parent != null) {
+            throw ConflictException(
+                "This expense is the commission or tax of another transaction; delete or correct that one instead",
+            )
+        }
         // A hidden transaction must not leave a balance that assumes it happened.
         transaction.applyToBalances(REVERSE)
         transaction.isDeleted = true
+        if (transaction.commission != null || transaction.tax != null) {
+            transactionRepository.findByParent(transaction)?.let(::dropFee)
+        }
         if (transaction.type == TransactionType.TRADE) requireNothingOversold(transaction.account)
     }
 
@@ -288,6 +326,9 @@ class TransactionServiceImpl(
             throw invalidField("toAmount", "is only valid for a cross-currency TRANSFER")
         }
         rejectTradeFields(request.ticker, request.quantity, request.unitPrice, request.tradeSide, request.market)
+        rejectCommission(request.commission, request.commissionCategoryId)
+        val tax = resolveTax(tax = request.tax, type = type, account = account, amount = amount)
+        requireFeeFor("taxCategoryId", request.taxCategoryId, fee = tax, feeName = "tax")
         return Transaction(
             type = type,
             amount = amount,
@@ -301,6 +342,7 @@ class TransactionServiceImpl(
             category = request.categoryId?.let { resolveCategory(it, type, owner) },
             topic = request.topicId?.let { topicService.getOwnedBy(it, owner) },
             note = request.note?.let({ requireMaxLength(it, "note") }),
+            tax = tax,
         )
     }
 
@@ -323,6 +365,9 @@ class TransactionServiceImpl(
             throw invalidField("topicId", "is not valid for a TRANSFER")
         }
         rejectTradeFields(request.ticker, request.quantity, request.unitPrice, request.tradeSide, request.market)
+        rejectCommission(request.commission, request.commissionCategoryId)
+        resolveTax(tax = request.tax, type = TransactionType.TRANSFER, account = account, amount = amount)
+        requireFeeFor("taxCategoryId", request.taxCategoryId, fee = null, feeName = "tax")
         val toAccount = accountService.getOwnedBy(toAccountId, owner)
         val toAmount = resolveToAmount(request.toAmount, account, toAccount)
         val rate =
@@ -369,7 +414,11 @@ class TransactionServiceImpl(
         rejectOnTrade("toAmount", request.toAmount)
         rejectOnTrade("categoryId", request.categoryId)
         rejectOnTrade("topicId", request.topicId)
+        rejectOnTrade("tax", request.tax, "is only valid for an INCOME")
+        rejectOnTrade("taxCategoryId", request.taxCategoryId, "is only valid for an INCOME")
         val side = request.tradeSide ?: throw invalidField("tradeSide", "is required for a TRADE")
+        val commission = request.commission?.let { resolveCommission(it, side) }
+        requireFeeFor("commissionCategoryId", request.commissionCategoryId, fee = commission, feeName = "commission")
         val asset =
             resolveAsset(
                 ticker = request.ticker ?: throw invalidField("ticker", "is required for a TRADE"),
@@ -398,7 +447,96 @@ class TransactionServiceImpl(
             market = asset.market,
             quantity = quantity,
             unitPrice = unitPrice,
+            commission = commission,
         )
+    }
+
+    /**
+     * Books a commission or tax as its own `EXPENSE` on the parent's account,
+     * on the parent's date and at its rate, so it counts as spending and stays
+     * out of a holding's cost.
+     */
+    private fun bookFee(
+        parent: Transaction,
+        amount: BigDecimal,
+        category: Category?,
+    ) {
+        transactionRepository
+            .save(
+                Transaction(
+                    type = TransactionType.EXPENSE,
+                    amount = amount,
+                    currency = parent.currency,
+                    exchangeRate = parent.exchangeRate,
+                    amountKzt = toKzt(amount, parent.exchangeRate),
+                    toAmount = null,
+                    occurredOn = parent.occurredOn,
+                    account = parent.account,
+                    toAccount = null,
+                    category = category,
+                    note = null,
+                    parent = parent,
+                ),
+            ).applyToBalances(APPLY)
+    }
+
+    /**
+     * Brings a parent's commission or tax expense in line with the parent as
+     * it now stands: books one that is new, re-books one that changed, drops
+     * one set to zero. [categoryId] is the patch's, applied to the expense.
+     */
+    private fun syncFee(
+        parent: Transaction,
+        owner: User,
+        categoryId: Optional<UUID>?,
+    ) {
+        val amount = parent.feeAmount()
+        if (amount == null && categoryId != null) {
+            val (field, feeName) =
+                if (parent.type == TransactionType.TRADE) "commissionCategoryId" to "commission" else "taxCategoryId" to "tax"
+            throw invalidField(field, "is only valid with a $feeName")
+        }
+        val fee = transactionRepository.findByParent(parent)
+        if (amount == null) {
+            fee?.let(::dropFee)
+            return
+        }
+        val category = categoryId?.orElse(null)?.let { resolveCategory(it, TransactionType.EXPENSE, owner) }
+        if (fee == null) {
+            bookFee(parent = parent, amount = amount, category = category)
+            return
+        }
+        fee.applyToBalances(REVERSE)
+        fee.amount = amount
+        fee.exchangeRate = parent.exchangeRate
+        fee.amountKzt = toKzt(amount, parent.exchangeRate)
+        fee.occurredOn = parent.occurredOn
+        fee.applyToBalances(APPLY)
+        if (categoryId != null) fee.category = category
+    }
+
+    private fun dropFee(fee: Transaction) {
+        fee.applyToBalances(REVERSE)
+        fee.isDeleted = true
+    }
+
+    /**
+     * A dividend's withheld tax, or null when there is none. The amount it is
+     * withheld from is the gross, so it may not exceed it.
+     */
+    private fun resolveTax(
+        tax: BigDecimal?,
+        type: TransactionType,
+        account: Account,
+        amount: BigDecimal,
+    ): BigDecimal? {
+        val value = tax?.let { optionalFee(it, "tax", MONEY_SCALE) } ?: return null
+        if (type != TransactionType.INCOME) throw invalidField("tax", "is only valid for an INCOME")
+        if (account.type != AccountType.BROKER) {
+            throw invalidField("tax", "is only valid on a BROKER account: it is the tax withheld from a dividend")
+        }
+        if (value > amount) throw invalidField("tax", "must not exceed the amount, which is the gross dividend")
+        return value
     }
 
     /** Selling more than the account holds would leave a negative position. */
@@ -445,6 +583,11 @@ class TransactionServiceImpl(
     ): BigDecimal? {
         rejectOnTrade("amount", request.amount, "is derived from quantity × unitPrice for a TRADE")
         rejectOnTrade("toAmount", request.toAmount)
+        rejectOnTrade("tax", request.tax, "is only valid for an INCOME")
+        rejectOnTrade("taxCategoryId", request.taxCategoryId, "is only valid for an INCOME")
+        request.commission?.let {
+            trade.commission = resolveCommission(it, checkNotNull(trade.tradeSide) { "A TRADE always has a side" })
+        }
         if (request.ticker != null || request.market != null) {
             // Either one changed re-checks both, with the market asked again.
             val asset =
@@ -722,6 +865,52 @@ private fun rejectTradeFields(
             "unitPrice" to unitPrice,
         ).firstOrNull { it.second != null }
     if (present != null) throw invalidField(present.first, "is only valid for a TRADE")
+}
+
+/** A commission belongs to a `BUY` or `SELL` and to nothing else. */
+private fun rejectCommission(
+    commission: BigDecimal?,
+    categoryId: Any?,
+) {
+    if (commission != null) throw invalidField("commission", "is only valid for a TRADE")
+    if (categoryId != null) throw invalidField("commissionCategoryId", "is only valid for a TRADE")
+}
+
+/** Null when zero; an `OPENING` moves no cash, so it pays no commission. */
+private fun resolveCommission(
+    commission: BigDecimal,
+    side: TradeSide,
+): BigDecimal? {
+    val value = optionalFee(commission, "commission", PRICE_SCALE)
+    if (value != null && side == TradeSide.OPENING) {
+        throw invalidField("commission", "is not valid on an OPENING, which moves no cash")
+    }
+    return value
+}
+
+/** A category for the fee's expense means nothing without a fee to book. */
+private fun requireFeeFor(
+    field: String,
+    categoryId: UUID?,
+    fee: BigDecimal?,
+    feeName: String,
+) {
+    if (categoryId != null && fee == null) throw invalidField(field, "is only valid with a $feeName")
+}
+
+/**
+ * The expense booking a commission or tax takes its amount, rate and date
+ * from its parent, so they are changed there; its category, note and topic
+ * are its own.
+ */
+private fun rejectOnFee(request: UpdateTransactionRequest) {
+    val message = "is set by the trade or dividend this expense is the commission or tax of; change it there"
+    listOf(
+        "amount" to request.amount,
+        "exchangeRate" to request.exchangeRate,
+        "occurredOn" to request.occurredOn,
+    ).firstOrNull { it.second != null }
+        ?.let { throw invalidField(it.first, message) }
 }
 
 private fun toKzt(

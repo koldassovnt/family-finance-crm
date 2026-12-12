@@ -11,6 +11,11 @@ trades on — `US`, `KASE` or `AIX` — instead of the account's currency decidi
 it, and a stock may only be bought from an account in the currency its market
 quotes it in. See "Markets" below; "Ticker format" and "Currency" changed with it.
 
+Commission and dividend tax (2026-12-12, migration `V16`): a trade can carry
+its commission and a dividend its withheld tax, each recorded as its own
+`EXPENSE` tied to it. See "Commission and dividend tax" below; this replaces
+the earlier rule that a fee is entered as a separate expense by hand.
+
 ## Scope
 
 Record what is bought and sold in a broker or crypto account, and show what is
@@ -140,10 +145,11 @@ kept per market (`market_quotes.market`), and a holding is one per account,
 - A broker or crypto account's operation form offers Income, Expense,
   Transfer and Trade. A dividend is an `INCOME` on the account it lands in,
   and a broker fee is an `EXPENSE` there, each with a category the owner
-  creates (the backend seeds none). A fee stays a separate transaction, not a
-  field on the `TRADE`, so it does not enter a holding's average price.
-  (Until 2026-11-19 the form offered only Transfer and Trade; the backend
-  always accepted both types here.) `reconcile` works as on any account.
+  creates (the backend seeds none). A trade's commission and a dividend's tax
+  can be entered on the trade or the dividend itself, which records the
+  `EXPENSE` for them — see "Commission and dividend tax". (Until 2026-11-19
+  the form offered only Transfer and Trade; the backend always accepted both
+  types here.) `reconcile` works as on any account.
 
 ### The three sides
 
@@ -168,6 +174,65 @@ kept per market (`market_quotes.market`), and a holding is one per account,
   the balance with nothing sold. Correct or delete the sale first.
 - The trade fields, `market` included, are rejected on any transaction that
   is not a `TRADE`.
+
+## Commission and dividend tax
+
+Decided with the owner on 2026-12-12, one question at a time. Until then a
+fee was an `EXPENSE` the owner entered separately by hand; now the form takes
+it with the trade or the dividend, and the backend records that `EXPENSE`.
+
+### What is entered
+
+- **`commission` on a `BUY` or `SELL`**, optional, in the account's currency.
+  - On a **stock** it is **per share**: the expense is `commission × quantity`.
+    10 shares at a commission of 0.5 is an expense of 5.
+  - On a **coin** (a ticker with `/`, in any account) it is the **total** for
+    the trade. Told apart by the ticker, as everywhere else, not by account type.
+  - Rejected on an `OPENING`, which moves no cash.
+- **`tax` on an `INCOME` in a `BROKER` account**, optional, an amount (not a
+  percentage) in the account's currency. The `INCOME`'s `amount` is the
+  **gross** dividend; the tax may not exceed it. Rejected on any other type,
+  and on an `INCOME` in any other account type — there are no dividends on
+  crypto.
+- **`commissionCategoryId` / `taxCategoryId`**, optional: one of the owner's
+  `EXPENSE` categories for the recorded expense. Left out, the expense is
+  uncategorised. Rejected without a commission or tax to go with it.
+
+Zero means none: a `commission` or `tax` of 0 records no expense. Negative is
+a 400. The expense amount is rounded to four decimals, and a commission that
+rounds to zero is a 400.
+
+### What is recorded
+
+The trade or the dividend as before, plus one `EXPENSE` on the same account
+with the commission or tax total, and **the parent's date, currency and
+exchange rate**. The expense carries `parent_id`, the transaction it belongs to.
+
+- **Cash:** a `BUY` debits `amount + commission total`, a `SELL` credits
+  `amount − commission total`, a dividend leaves `gross − tax` in the account —
+  each as the sum of the two transactions, not by changing the parent's
+  `amount`.
+- **Holdings:** the commission is not part of a holding's cost or average
+  price; only the trade's `quantity × unitPrice` is.
+- **Reports and budgets:** the expense is an ordinary `EXPENSE`, so it counts
+  in the monthly summary, in its category's budget, and in the export. The
+  dividend counts as income at its gross.
+
+### Tied to its parent
+
+- **Deleting** the trade or dividend deletes its expense.
+- **`PATCH` on the parent** keeps the expense in step: a new `quantity`,
+  `commission` or `tax` recomputes it, a new `occurredOn` moves it, a new
+  `exchangeRate` re-converts it. Setting `commission` or `tax` to 0 removes the
+  expense; setting one where there was none creates it. `commissionCategoryId`
+  / `taxCategoryId` on the parent's `PATCH` set or (explicit `null`) clear the
+  expense's category.
+- **The expense itself** cannot be deleted directly (409), and its `amount`,
+  `exchangeRate` and `occurredOn` cannot be changed directly (400): change the
+  parent. Its category, note and topic can be edited like any expense's.
+
+Fees recorded by hand as separate expenses before this stay as they are; they
+are not linked to anything.
 
 ## Holdings
 
@@ -206,8 +271,8 @@ last few decimals (61000.4965 rather than 61000.5). Display it rounded.
 
 | Method | Path                              | Purpose |
 |--------|-----------------------------------|---------|
-| POST   | `/api/v1/transactions`            | record a trade: `type=TRADE`, `accountId`, `tradeSide`, `ticker`, `market` (a stock), `quantity`, `unitPrice`, `exchangeRate` (non-KZT account), optional `occurredOn`, `note` |
-| PATCH  | `/api/v1/transactions/{id}`       | correct `ticker`, `market`, `quantity`, `unitPrice`, `exchangeRate`, `occurredOn`, `note` |
+| POST   | `/api/v1/transactions`            | record a trade: `type=TRADE`, `accountId`, `tradeSide`, `ticker`, `market` (a stock), `quantity`, `unitPrice`, `exchangeRate` (non-KZT account), optional `commission`, `commissionCategoryId`, `occurredOn`, `note`. A dividend: `type=INCOME` on a `BROKER` account, optional `tax`, `taxCategoryId` |
+| PATCH  | `/api/v1/transactions/{id}`       | correct `ticker`, `market`, `quantity`, `unitPrice`, `exchangeRate`, `commission`, `commissionCategoryId`, `occurredOn`, `note`; on a dividend also `tax`, `taxCategoryId` |
 | DELETE | `/api/v1/transactions/{id}`       | soft delete; the balance is reversed and holdings recompute |
 | GET    | `/api/v1/investments`             | every holding across the caller's own accounts, with totals |
 | GET    | `/api/v1/accounts/{id}/holdings`  | the same shape for one account; readable by a viewer |
@@ -216,6 +281,12 @@ last few decimals (61000.4965 rather than 61000.5). Display it rounded.
 `unitPrice`, null on anything that is not a trade; `market` is null on a coin
 too, and read the old way for a trade stored without one. The XLSX export
 gained a `Market` column after `Ticker`.
+
+It also gained `commission` (as entered: per share on a stock, the total on a
+coin; null when none), `tax` (null when none) and `parentId` (set only on the
+`EXPENSE` recording a commission or tax — the frontend greys out its delete,
+amount, rate and date). The export gained `Commission` and `Tax` columns after
+`Unit price`.
 
 Both holdings endpoints return:
 
@@ -462,7 +533,5 @@ A market total is null only when nothing in it is priced.
 
 - **Realised gain** on a sale.
 - **Price history**, and pre-filling a transaction's rate from the stored one.
-- **Fees.** There is no fee field; a fee can be folded into the price or
-  recorded as an `EXPENSE` on the account.
 - **Corporate actions** (splits, ticker changes). A ticker can be corrected
   per trade; a split means editing quantities and prices by hand.

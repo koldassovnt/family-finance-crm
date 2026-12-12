@@ -298,6 +298,9 @@ interface TransactionRepository : JpaRepository<Transaction, UUID> {
     )
     fun findAllTrades(): List<Transaction>
 
+    /** The `EXPENSE` booking a trade's commission or a dividend's tax, if it has one. */
+    fun findByParent(parent: Transaction): Transaction?
+
     @Query(
         """
         SELECT count(t) > 0 FROM Transaction t

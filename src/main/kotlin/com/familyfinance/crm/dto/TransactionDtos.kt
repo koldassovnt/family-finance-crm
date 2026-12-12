@@ -57,6 +57,20 @@ data class CreateTransactionRequest(
     val quantity: BigDecimal? = null,
     /** `TRADE` only, and required there: the price of one unit in the account's currency. */
     val unitPrice: BigDecimal? = null,
+    /**
+     * A `BUY` or `SELL` only, in the account's currency: per share on a stock,
+     * the trade's total on a coin. Booked as its own `EXPENSE`; 0 means none.
+     */
+    val commission: BigDecimal? = null,
+    /** The `EXPENSE` category for the [commission]'s expense; left out, it is uncategorised. */
+    val commissionCategoryId: UUID? = null,
+    /**
+     * An `INCOME` on a `BROKER` account only: tax withheld from a dividend,
+     * whose `amount` is then the gross. Booked as its own `EXPENSE`; 0 means none.
+     */
+    val tax: BigDecimal? = null,
+    /** The `EXPENSE` category for the [tax]'s expense; left out, it is uncategorised. */
+    val taxCategoryId: UUID? = null,
 )
 
 /**
@@ -90,6 +104,14 @@ data class UpdateTransactionRequest(
     val quantity: BigDecimal? = null,
     /** `TRADE` only; re-derives the amount and re-applies the balance difference. */
     val unitPrice: BigDecimal? = null,
+    /** A `BUY` or `SELL` only. Re-books its expense; 0 removes it, a first one creates it. */
+    val commission: BigDecimal? = null,
+    /** Sets the commission expense's category; an explicit `null` clears it. */
+    val commissionCategoryId: Optional<UUID>? = null,
+    /** An `INCOME` on a `BROKER` account only. Re-books its expense; 0 removes it, a first one creates it. */
+    val tax: BigDecimal? = null,
+    /** Sets the tax expense's category; an explicit `null` clears it. */
+    val taxCategoryId: Optional<UUID>? = null,
 )
 
 data class TransactionResponse(
@@ -114,6 +136,16 @@ data class TransactionResponse(
     val market: Market?,
     val quantity: BigDecimal?,
     val unitPrice: BigDecimal?,
+    /** As entered: per share on a stock, the total on a coin. Null when there is none. */
+    val commission: BigDecimal?,
+    /** Tax withheld from a dividend, whose [amount] is the gross. Null when there is none. */
+    val tax: BigDecimal?,
+    /**
+     * Set only on the `EXPENSE` that books a commission or tax: the trade or
+     * dividend it belongs to. Its amount, rate and date change only there, and
+     * it is deleted only with it.
+     */
+    val parentId: UUID?,
 )
 
 /**

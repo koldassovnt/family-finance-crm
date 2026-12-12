@@ -58,8 +58,11 @@ class TransactionServiceImplTest {
 
     private val owner = user()
 
+    /** Everything [TransactionRepository.save] was given, in order. */
+    private val saved = mutableListOf<Transaction>()
+
     init {
-        every { transactionRepository.save(any<Transaction>()) } answers { firstArg<Transaction>().withId() }
+        every { transactionRepository.save(any<Transaction>()) } answers { firstArg<Transaction>().withId().also { saved += it } }
         every { marketDataService.lookUp(any(), any()) } returns Listing.Unknown
     }
 
@@ -933,6 +936,334 @@ class TransactionServiceImplTest {
         service.update(trade.idValue, owner, UpdateTransactionRequest(market = Market.AIX))
 
         verify(exactly = 1) { marketDataService.lookUp(Market.AIX, "HSBK") }
+    }
+
+    // Commission and dividend tax: each is booked as its own EXPENSE, tied to its parent.
+
+    @Test
+    fun `a stock commission is booked as an expense of commission times quantity`() {
+        val broker = account(owner, balance = "2000", type = AccountType.BROKER)
+
+        val trade = tradeWithCommission(broker, TradeSide.BUY, quantity = "10", unitPrice = "100", commission = "0.5")
+
+        val fee = bookedFee()
+        assertEquals(
+            listOf(TransactionType.EXPENSE, BigDecimal("5.0000"), trade),
+            listOf(fee.type, fee.amount, fee.parent),
+        )
+    }
+
+    @Test
+    fun `a commission debits the account on top of the trade, leaving the trade's amount alone`() {
+        val broker = account(owner, balance = "2000", type = AccountType.BROKER)
+
+        val trade = tradeWithCommission(broker, TradeSide.BUY, quantity = "10", unitPrice = "100", commission = "0.5")
+
+        assertEquals(BigDecimal("1000.0000") to BigDecimal("995.0000"), trade.amount to broker.balance)
+    }
+
+    @Test
+    fun `a coin commission is the total for the trade`() {
+        val crypto = account(owner, balance = "100000", type = AccountType.CRYPTO)
+
+        tradeWithCommission(crypto, TradeSide.BUY, quantity = "0.002", unitPrice = "30000000", commission = "150", ticker = "BTC/KZT")
+
+        assertEquals(BigDecimal("150.0000"), bookedFee().amount)
+    }
+
+    @Test
+    fun `a sale's commission is taken from what the sale credits`() {
+        val broker = account(owner, balance = "0", type = AccountType.BROKER)
+        val bought = trade(broker, TradeSide.OPENING, quantity = "10", unitPrice = "100")
+        every { transactionRepository.findTradesByAccount(broker) } returns listOf(bought)
+
+        tradeWithCommission(broker, TradeSide.SELL, quantity = "4", unitPrice = "150", commission = "1")
+
+        assertEquals(BigDecimal("596.0000"), broker.balance)
+    }
+
+    @Test
+    fun `the commission expense takes the trade's rate and date`() {
+        val broker = account(owner, balance = "2000", currency = "USD", type = AccountType.BROKER)
+
+        tradeWithCommission(
+            broker,
+            TradeSide.BUY,
+            quantity = "2",
+            unitPrice = "100",
+            commission = "1.5",
+            ticker = "VOO.US",
+            exchangeRate = "500",
+        )
+
+        val fee = bookedFee()
+        assertEquals(
+            listOf(BigDecimal("500"), BigDecimal("1500.0000"), today),
+            listOf(fee.exchangeRate, fee.amountKzt, fee.occurredOn),
+        )
+    }
+
+    @Test
+    fun `the commission expense gets the category chosen for it`() {
+        val broker = account(owner, balance = "2000", type = AccountType.BROKER)
+        val fees = category(owner, kind = CategoryKind.EXPENSE)
+        every { categoryService.getOwnedBy(fees.idValue, owner) } returns fees
+        every { accountService.getOwnedBy(broker.idValue, owner) } returns broker
+
+        service.create(
+            owner,
+            tradeRequest(broker, TradeSide.BUY, quantity = "1", unitPrice = "10")
+                .copy(commission = BigDecimal("1"), commissionCategoryId = fees.idValue),
+        )
+
+        assertEquals(fees, bookedFee().category)
+    }
+
+    @Test
+    fun `a zero commission books no expense`() {
+        val broker = account(owner, balance = "2000", type = AccountType.BROKER)
+
+        val trade = tradeWithCommission(broker, TradeSide.BUY, quantity = "1", unitPrice = "10", commission = "0")
+
+        assertEquals(listOf(trade), saved)
+    }
+
+    @Test
+    fun `rejects a commission on an opening position, which moves no cash`() {
+        val broker = account(owner, balance = "0", type = AccountType.BROKER)
+
+        val error =
+            assertThrows<ValidationException> {
+                tradeWithCommission(broker, TradeSide.OPENING, quantity = "1", unitPrice = "10", commission = "1")
+            }
+
+        assertEquals(setOf("commission"), error.fieldErrors.keys)
+    }
+
+    @Test
+    fun `rejects a negative commission`() {
+        val broker = account(owner, balance = "100", type = AccountType.BROKER)
+
+        val error =
+            assertThrows<ValidationException> {
+                tradeWithCommission(broker, TradeSide.BUY, quantity = "1", unitPrice = "10", commission = "-1")
+            }
+
+        assertEquals(setOf("commission"), error.fieldErrors.keys)
+    }
+
+    @Test
+    fun `rejects a commission category without a commission`() {
+        val broker = account(owner, balance = "100", type = AccountType.BROKER)
+        every { accountService.getOwnedBy(broker.idValue, owner) } returns broker
+
+        val error =
+            assertThrows<ValidationException> {
+                service.create(
+                    owner,
+                    tradeRequest(broker, TradeSide.BUY, quantity = "1", unitPrice = "10").copy(commissionCategoryId = UUID.randomUUID()),
+                )
+            }
+
+        assertEquals(setOf("commissionCategoryId"), error.fieldErrors.keys)
+    }
+
+    @Test
+    fun `rejects a commission on an expense`() {
+        val account = account(owner, balance = "100")
+        every { accountService.getOwnedBy(account.idValue, owner) } returns account
+
+        val error =
+            assertThrows<ValidationException> {
+                service.create(owner, request(TransactionType.EXPENSE, "50", account.idValue).copy(commission = BigDecimal("1")))
+            }
+
+        assertEquals(setOf("commission"), error.fieldErrors.keys)
+    }
+
+    @Test
+    fun `a dividend's tax is booked as an expense, leaving the net in the account`() {
+        val broker = account(owner, balance = "0", type = AccountType.BROKER)
+
+        val dividend = dividend(broker, amount = "100", tax = "15")
+
+        val fee = bookedFee()
+        assertEquals(
+            listOf(BigDecimal("15"), dividend, BigDecimal("85")),
+            listOf(fee.amount, fee.parent, broker.balance),
+        )
+    }
+
+    @Test
+    fun `rejects a tax on an income outside a broker account`() {
+        val crypto = account(owner, balance = "0", type = AccountType.CRYPTO)
+
+        val error = assertThrows<ValidationException> { dividend(crypto, amount = "100", tax = "15") }
+
+        assertEquals(setOf("tax"), error.fieldErrors.keys)
+    }
+
+    @Test
+    fun `rejects a tax larger than the gross dividend`() {
+        val broker = account(owner, balance = "0", type = AccountType.BROKER)
+
+        val error = assertThrows<ValidationException> { dividend(broker, amount = "10", tax = "15") }
+
+        assertEquals(setOf("tax"), error.fieldErrors.keys)
+    }
+
+    @Test
+    fun `rejects a tax on an expense`() {
+        val broker = account(owner, balance = "100", type = AccountType.BROKER)
+        every { accountService.getOwnedBy(broker.idValue, owner) } returns broker
+
+        val error =
+            assertThrows<ValidationException> {
+                service.create(owner, request(TransactionType.EXPENSE, "50", broker.idValue).copy(tax = BigDecimal("1")))
+            }
+
+        assertEquals(setOf("tax"), error.fieldErrors.keys)
+    }
+
+    @Test
+    fun `correcting a trade's quantity re-books its commission`() {
+        val broker = account(owner, balance = "2000", type = AccountType.BROKER)
+        val trade = tradeWithCommission(broker, TradeSide.BUY, quantity = "10", unitPrice = "100", commission = "0.5")
+        val fee = bookedFee()
+        every { transactionRepository.findByParent(trade) } returns fee
+        every { transactionRepository.findTradesByAccount(broker) } returns listOf(trade)
+
+        service.update(trade.idValue, owner, UpdateTransactionRequest(quantity = BigDecimal("12")))
+
+        assertEquals(BigDecimal("6.0000") to BigDecimal("794.0000"), fee.amount to broker.balance)
+    }
+
+    @Test
+    fun `moving a trade's date moves its commission`() {
+        val broker = account(owner, balance = "2000", type = AccountType.BROKER)
+        val trade = tradeWithCommission(broker, TradeSide.BUY, quantity = "10", unitPrice = "100", commission = "0.5")
+        val fee = bookedFee()
+        every { transactionRepository.findByParent(trade) } returns fee
+
+        service.update(trade.idValue, owner, UpdateTransactionRequest(occurredOn = today.minusDays(3)))
+
+        assertEquals(today.minusDays(3), fee.occurredOn)
+    }
+
+    @Test
+    fun `setting a commission to zero removes its expense`() {
+        val broker = account(owner, balance = "2000", type = AccountType.BROKER)
+        val trade = tradeWithCommission(broker, TradeSide.BUY, quantity = "10", unitPrice = "100", commission = "0.5")
+        val fee = bookedFee()
+        every { transactionRepository.findByParent(trade) } returns fee
+
+        service.update(trade.idValue, owner, UpdateTransactionRequest(commission = BigDecimal.ZERO))
+
+        assertEquals(listOf(true, null, BigDecimal("1000.0000")), listOf(fee.isDeleted, trade.commission, broker.balance))
+    }
+
+    @Test
+    fun `adding a commission to a trade that had none books one`() {
+        val broker = account(owner, balance = "2000", type = AccountType.BROKER)
+        val trade = trade(broker, TradeSide.BUY, quantity = "10", unitPrice = "100")
+        every { transactionRepository.findByParent(trade) } returns null
+
+        service.update(trade.idValue, owner, UpdateTransactionRequest(commission = BigDecimal("0.5")))
+
+        assertEquals(BigDecimal("5.0000") to BigDecimal("995.0000"), bookedFee().amount to broker.balance)
+    }
+
+    @Test
+    fun `rejects lowering a dividend below the tax withheld from it`() {
+        val broker = account(owner, balance = "0", type = AccountType.BROKER)
+        val dividend = dividend(broker, amount = "100", tax = "15")
+
+        val error =
+            assertThrows<ValidationException> {
+                service.update(dividend.idValue, owner, UpdateTransactionRequest(amount = BigDecimal("10")))
+            }
+
+        assertEquals(setOf("tax"), error.fieldErrors.keys)
+    }
+
+    @Test
+    fun `deleting a trade deletes its commission`() {
+        val broker = account(owner, balance = "2000", type = AccountType.BROKER)
+        val trade = tradeWithCommission(broker, TradeSide.BUY, quantity = "10", unitPrice = "100", commission = "0.5")
+        val fee = bookedFee()
+        every { transactionRepository.findByParent(trade) } returns fee
+        every { transactionRepository.findTradesByAccount(broker) } returns emptyList()
+
+        service.softDelete(trade.idValue, owner)
+
+        assertEquals(true to BigDecimal("2000.0000"), fee.isDeleted to broker.balance)
+    }
+
+    @Test
+    fun `refuses to delete a commission expense on its own`() {
+        val broker = account(owner, balance = "2000", type = AccountType.BROKER)
+        tradeWithCommission(broker, TradeSide.BUY, quantity = "10", unitPrice = "100", commission = "0.5")
+        val fee = bookedFee()
+        every { transactionRepository.findDetailedById(fee.idValue) } returns fee
+
+        assertThrows<ConflictException> { service.softDelete(fee.idValue, owner) }
+    }
+
+    @Test
+    fun `rejects changing a commission expense's amount directly`() {
+        val broker = account(owner, balance = "2000", type = AccountType.BROKER)
+        tradeWithCommission(broker, TradeSide.BUY, quantity = "10", unitPrice = "100", commission = "0.5")
+        val fee = bookedFee()
+        every { transactionRepository.findDetailedById(fee.idValue) } returns fee
+
+        val error =
+            assertThrows<ValidationException> {
+                service.update(fee.idValue, owner, UpdateTransactionRequest(amount = BigDecimal("7")))
+            }
+
+        assertEquals(setOf("amount"), error.fieldErrors.keys)
+    }
+
+    @Test
+    fun `a commission expense's note can still be edited directly`() {
+        val broker = account(owner, balance = "2000", type = AccountType.BROKER)
+        tradeWithCommission(broker, TradeSide.BUY, quantity = "10", unitPrice = "100", commission = "0.5")
+        val fee = bookedFee()
+        every { transactionRepository.findDetailedById(fee.idValue) } returns fee
+
+        service.update(fee.idValue, owner, UpdateTransactionRequest(note = Optional.of("Freedom fee")))
+
+        assertEquals("Freedom fee", fee.note)
+    }
+
+    private fun bookedFee(): Transaction = saved.last { it.parent != null }
+
+    private fun tradeWithCommission(
+        account: Account,
+        side: TradeSide,
+        quantity: String,
+        unitPrice: String,
+        commission: String,
+        ticker: String = "VOO",
+        exchangeRate: String? = null,
+    ): Transaction {
+        every { accountService.getOwnedBy(account.idValue, owner) } returns account
+        return service
+            .create(
+                owner,
+                tradeRequest(account, side, quantity, unitPrice, ticker, exchangeRate).copy(commission = BigDecimal(commission)),
+            ).also { every { transactionRepository.findDetailedById(it.idValue) } returns it }
+    }
+
+    private fun dividend(
+        account: Account,
+        amount: String,
+        tax: String,
+    ): Transaction {
+        every { accountService.getOwnedBy(account.idValue, owner) } returns account
+        return service
+            .create(owner, request(TransactionType.INCOME, amount, account.idValue).copy(tax = BigDecimal(tax)))
+            .also { every { transactionRepository.findDetailedById(it.idValue) } returns it }
     }
 
     private fun trade(

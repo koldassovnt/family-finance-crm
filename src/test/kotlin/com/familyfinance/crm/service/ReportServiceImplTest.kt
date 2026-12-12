@@ -61,6 +61,8 @@ class ReportServiceImplTest {
                 "Market",
                 "Quantity",
                 "Unit price",
+                "Commission",
+                "Tax",
                 "Note",
             ),
             sheet.getRow(0).map { it.stringCellValue },
