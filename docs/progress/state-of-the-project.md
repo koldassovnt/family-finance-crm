@@ -20,21 +20,31 @@ section below was last checked on 2026-09-20; that repo moves on its own.
 The original Phase 7 (*Automation & Family Access*) was dropped and its number
 reused by topics. Phases 5 and 6 keep theirs.
 
-**Migrations run to `V15`.** V1 initial schema, V2 budgets/goals, V3
+**Migrations run to `V16`.** V1 initial schema, V2 budgets/goals, V3
 transaction exchange rate, V4 budget versions, V5 goal archived + password
 rotation, V6 bills, V7 topics, V8 shares, V9 trades, V10 market quotes, V11 a
 family flag on transactions (withdrawn and dropped by V12), V12 planned
 purchases, V13 a user's Telegram username, V14 the Telegram user and chat
-ids, V15 a stock trade's and a stock quote's market. Live runs `1.7.1` (rename by market), deployed 2026-12-08 after an on-demand
-dump (`family_finance-2026-12-08_2226.dump`); `1.7.0` earlier that day (dump `family_finance-2026-12-08_2215.dump`), with `db/backfill-trade-markets.sql` run straight after; `1.6.2` on 2026-10-20, `1.6.1` earlier that day, `1.6.0` on 2026-10-15.
+ids, V15 a stock trade's and a stock quote's market, V16 a trade's commission,
+a dividend's tax and the expense's link to them. Live runs `1.8.0` (commission and dividend tax), deployed
+2026-12-12 after an on-demand dump (`family_finance-2026-12-12_1820.dump`); `1.7.1` (rename by market) on 2026-12-08
+(dump `family_finance-2026-12-08_2226.dump`); `1.7.0` earlier that day (dump `family_finance-2026-12-08_2215.dump`), with `db/backfill-trade-markets.sql` run straight after; `1.6.2` on 2026-10-20, `1.6.1` earlier that day, `1.6.0` on 2026-10-15.
 
-**Tests: 347, all passing** (2026-10-20), unit-only with MockK. Integration tests are
+**Tests: 422, all passing** (2026-12-12), unit-only with MockK. Integration tests are
 deliberately deferred by the requirements until there is a frontend and a
 Telegram bot to test against. The frontend exists and the bot is on its way,
 so this is worth revisiting rather than treating as settled.
 
 ### Endpoints added most recently
 
+- Commission and dividend tax (2026-12-12, `V16`, deployed as `1.8.0` that
+  day): a `BUY`/`SELL` takes `commission` (per share on a stock, the total on
+  a coin) and `commissionCategoryId`; an `INCOME` on a `BROKER` account takes
+  `tax` and `taxCategoryId`, its amount being the gross. Each is booked as its
+  own `EXPENSE` with `parentId`, kept in step with its parent and deleted with
+  it; it cannot be deleted or have its amount, rate or date changed on its
+  own. `TransactionResponse` gained `commission`, `tax`, `parentId`; the
+  export `Commission` and `Tax` columns. See the Phase 5 doc.
 - Markets (2026-12-08, `V15`, deployed as `1.7.0` that day): a stock
   `TRADE` takes `market` (`US`, `KASE`, `AIX`), listed by
   `GET /api/v1/market-data/markets`; `TransactionResponse` and each holding
